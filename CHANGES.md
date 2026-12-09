@@ -18,6 +18,9 @@ Unreleased
   `request` fails, with `RefusedStream`, once a GOAWAY frame has been received
   or sent; `Client_connection.is_going_away` tells whether that is the case.
   Pending PING callbacks get `` Error `EOF `` when the connection shuts down.
+- h2: don't end a request or response body early when it is closed with
+  bytes that the flow-control window doesn't let through yet: END_STREAM now
+  waits for them ([#278](https://github.com/anmonteiro/ocaml-h2/issues/278))
 
 0.13.0 2024-09-04
 --------------

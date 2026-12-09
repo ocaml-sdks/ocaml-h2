@@ -2413,6 +2413,60 @@ module Client_connection_tests = struct
     writer_closed t;
     reader_closed t
 
+  let window_update_from_server ?(stream_id = 1l) n =
+    { Frame.frame_header =
+        { payload_length = 0
+        ; stream_id
+        ; flags = Flags.default_flags
+        ; frame_type = WindowUpdate
+        }
+    ; frame_payload = Frame.WindowUpdate n
+    }
+
+  (* A request body larger than the stream's flow-control window, closed
+   * right after it is written: END_STREAM must wait for the rest of the
+   * body. *)
+  let test_flow_control_body_closed_with_bytes_pending () =
+    let t =
+      create_and_handle_preface ~settings:Settings.[ InitialWindowSize 5l ] ()
+    in
+    let request = Request.create ~scheme:"http" `POST "/" in
+    let request_body =
+      Client_connection.request
+        t
+        request
+        ~flush_headers_immediately:true
+        ~error_handler:default_error_handler
+        ~response_handler:(fun _ _ -> ())
+    in
+    flush_request t;
+    Body.Writer.write_string request_body "helloworld";
+    Body.Writer.close request_body;
+    let data ?(end_stream = false) s =
+      Printf.sprintf
+        "%d on 1 %S%s"
+        (Frame.FrameType.serialize Data)
+        s
+        (if end_stream then " END_STREAM" else "")
+    in
+    let summary frames =
+      List.map2
+        (fun line { Frame.frame_header = { flags; _ }; _ } ->
+           if Flags.test_end_stream flags then line ^ " END_STREAM" else line)
+        (frame_summary frames)
+        frames
+    in
+    let check msg expected =
+      let frames = written_frames t in
+      Alcotest.(check (list string)) msg expected (summary frames)
+    in
+    check "The first 5 bytes" [ data "hello" ];
+    writer_yielded t;
+    read_frames t [ window_update_from_server 5l ];
+    check "The next 5 bytes" [ data "world" ];
+    check "END_STREAM" [ data ~end_stream:true "" ];
+    writer_yielded t
+
   let suite =
     [ "initial reader state", `Quick, test_initial_reader_state
     ; "set up client connection", `Quick, test_set_up_connection
@@ -2527,6 +2581,9 @@ module Client_connection_tests = struct
     ; "GOAWAY on an idle connection", `Quick, test_goaway_idle_connection
     ; "GOAWAY with an error code", `Quick, test_goaway_error
     ; "GOAWAY twice", `Quick, test_goaway_twice
+    ; ( "flow control -- request body closed with bytes pending"
+      , `Quick
+      , test_flow_control_body_closed_with_bytes_pending )
     ]
 end
 
