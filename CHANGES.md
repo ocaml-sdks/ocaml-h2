@@ -10,6 +10,14 @@ Unreleased
   keep the HPACK decoder in sync, and the bytes of DATA frames are given back
   to the connection's flow-control window, also after the stream is no longer
   tracked.
+- h2 (client): handle GOAWAY frames from the server gracefully. Streams above
+  the frame's last stream identifier fail with
+  `` `Protocol_error (RefusedStream, _) `` (safe to retry); the others go on,
+  and the connection is shut down once they have completed, instead of at
+  once. A GOAWAY frame with an error code fails all the streams with it.
+  `request` fails, with `RefusedStream`, once a GOAWAY frame has been received
+  or sent; `Client_connection.is_going_away` tells whether that is the case.
+  Pending PING callbacks get `` Error `EOF `` when the connection shuts down.
 
 0.13.0 2024-09-04
 --------------

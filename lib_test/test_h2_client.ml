@@ -1657,6 +1657,8 @@ module Client_connection_tests = struct
            | Frame.RSTStream e -> Format.asprintf " %a" Error_code.pp_hum e
            | WindowUpdate n -> Printf.sprintf " +%ld" n
            | Data bs -> Printf.sprintf " %S" (bs_to_string bs)
+           | GoAway (last_stream_id, e, _) ->
+             Format.asprintf " last %ld %a" last_stream_id Error_code.pp_hum e
            | _ -> ""
          in
          Printf.sprintf
@@ -2142,6 +2144,275 @@ module Client_connection_tests = struct
     cancel_request t body;
     writer_yielded t
 
+  let goaway_frame ?(debug_data = "") last_stream_id error_code =
+    { Frame.frame_header =
+        { payload_length = 0
+        ; stream_id = 0l
+        ; flags = Flags.default_flags
+        ; frame_type = GoAway
+        }
+    ; frame_payload =
+        Frame.GoAway
+          ( last_stream_id
+          , error_code
+          , Bigstringaf.of_string
+              ~off:0
+              ~len:(String.length debug_data)
+              debug_data )
+    }
+
+  let go_away_frame_written last_stream_id error_code =
+    Format.asprintf
+      "%d on 0 last %ld %a"
+      (Frame.FrameType.serialize GoAway)
+      last_stream_id
+      Error_code.pp_hum
+      error_code
+
+  let error_testable =
+    Alcotest.of_pp (fun fmt (e : Client_connection.error) ->
+      match e with
+      | `Protocol_error (code, msg) ->
+        Format.fprintf fmt "Protocol_error (%a, %S)" Error_code.pp_hum code msg
+      | `Malformed_response msg ->
+        Format.fprintf fmt "Malformed_response %S" msg
+      | `Invalid_response_body_length _ ->
+        Format.pp_print_string fmt "Invalid_response_body_length"
+      | `Exn exn -> Format.fprintf fmt "Exn %s" (Printexc.to_string exn))
+
+  (* A POST request whose stream errors are recorded in [errors]. *)
+  let post t errors =
+    let request = Request.create ~scheme:"http" `POST "/" in
+    let responses = ref [] in
+    let body =
+      Client_connection.request
+        t
+        request
+        ~flush_headers_immediately:true
+        ~error_handler:(fun e -> errors := e :: !errors)
+        ~response_handler:(fun response body ->
+          responses := (response, body) :: !responses)
+    in
+    body, responses
+
+  let refused =
+    `Protocol_error
+      (Error_code.RefusedStream, "stream not processed before GOAWAY")
+
+  let test_goaway_no_error () =
+    let t = create_and_handle_preface () in
+    let errors1 = ref [] and errors3 = ref [] in
+    let body1, responses1 = post t errors1 in
+    let body3, _ = post t errors3 in
+    let (_ : Frame.t list) = written_frames t in
+    let ping_result = ref None in
+    ping t (fun r -> ping_result := Some r);
+    let (_ : Frame.t list) = written_frames t in
+    Alcotest.(check bool) "Not going away" false (is_going_away t);
+    read_frames t [ goaway_frame 1l Error_code.NoError ];
+    Alcotest.(check bool) "Going away" true (is_going_away t);
+    Alcotest.(check (list error_testable))
+      "Stream 3 was not processed"
+      [ refused ]
+      !errors3;
+    Alcotest.(check bool)
+      "Stream 3's body is closed"
+      true
+      (Body.Writer.is_closed body3);
+    Alcotest.(check (list error_testable)) "Stream 1 goes on" [] !errors1;
+    ready_to_read t;
+    writer_yielded t;
+    (* No new stream. *)
+    let errors5 = ref [] in
+    let body5, _ = post t errors5 in
+    Alcotest.(check (list error_testable))
+      "A new request is refused"
+      [ `Protocol_error (Error_code.RefusedStream, "connection going away") ]
+      !errors5;
+    Alcotest.(check bool)
+      "Its body is closed"
+      true
+      (Body.Writer.is_closed body5);
+    writer_yielded t;
+    (* Stream 1 completes. *)
+    Body.Writer.write_string body1 "request";
+    Body.Writer.close body1;
+    check_frames
+      "Stream 1's request body"
+      [ Printf.sprintf "%d on 1 \"request\"" (Frame.FrameType.serialize Data) ]
+      t;
+    check_frames
+      "Stream 1's END_STREAM"
+      [ Printf.sprintf "%d on 1 \"\"" (Frame.FrameType.serialize Data) ]
+      t;
+    let hpack_encoder = Hpack.Encoder.create 4096 in
+    read_response
+      t
+      hpack_encoder
+      ~flags:Flags.(default_flags |> set_end_header)
+      (Response.create `OK);
+    let data, eof =
+      match !responses1 with
+      | [ (_, body) ] -> read_body body
+      | _ -> Alcotest.fail "Expected a response on stream 1"
+    in
+    ready_to_read t;
+    read_response_body t "response";
+    Alcotest.(check string)
+      "Stream 1's response"
+      "response"
+      (Buffer.contents data);
+    Alcotest.(check bool) "Stream 1's response ended" true !eof;
+    Alcotest.(check (list error_testable)) "Stream 1 completed" [] !errors1;
+    (* The last stream completed: the connection shuts down. *)
+    ready_to_read t;
+    check_frames
+      "WINDOW_UPDATE, then GOAWAY"
+      [ window_update_frame 8
+      ; window_update_frame ~stream_id:1l 8
+      ; go_away_frame_written 3l Error_code.NoError
+      ]
+      t;
+    writer_closed t;
+    reader_closed t;
+    Alcotest.(check bool)
+      "The pending PING fails"
+      true
+      (!ping_result = Some (Error `EOF))
+
+  (* After GOAWAY, the response of the last stream ends before its request
+   * body: the connection shuts down once the request body ends too. *)
+  let test_goaway_response_ends_first () =
+    let t = create_and_handle_preface () in
+    let errors1 = ref [] in
+    let body1, responses1 = post t errors1 in
+    let (_ : Frame.t list) = written_frames t in
+    read_frames t [ goaway_frame 1l Error_code.NoError ];
+    let hpack_encoder = Hpack.Encoder.create 4096 in
+    read_response
+      t
+      hpack_encoder
+      ~flags:Flags.(default_flags |> set_end_header)
+      (Response.create `OK);
+    read_response_body t "response";
+    Alcotest.(check int) "Stream 1's response" 1 (List.length !responses1);
+    ready_to_read t;
+    writer_yielded t;
+    Body.Writer.close body1;
+    check_frames
+      "Stream 1's END_STREAM"
+      [ Printf.sprintf "%d on 1 \"\"" (Frame.FrameType.serialize Data) ]
+      t;
+    check_frames
+      "The connection shuts down"
+      [ go_away_frame_written 1l Error_code.NoError ]
+      t;
+    writer_closed t;
+    reader_closed t;
+    Alcotest.(check (list error_testable)) "Stream 1 completed" [] !errors1
+
+  let test_goaway_no_error_no_stream_left () =
+    let t = create_and_handle_preface () in
+    let errors1 = ref [] in
+    let _body1, _ = post t errors1 in
+    let (_ : Frame.t list) = written_frames t in
+    read_frames t [ goaway_frame 0l Error_code.NoError ];
+    Alcotest.(check (list error_testable))
+      "Stream 1 was not processed"
+      [ refused ]
+      !errors1;
+    check_frames
+      "GOAWAY"
+      [ go_away_frame_written 1l Error_code.NoError ]
+      t;
+    writer_closed t;
+    reader_closed t
+
+  let test_goaway_idle_connection () =
+    let t = create_and_handle_preface () in
+    read_frames t [ goaway_frame 0l Error_code.NoError ];
+    check_frames
+      "GOAWAY"
+      [ go_away_frame_written 0l Error_code.NoError ]
+      t;
+    writer_closed t;
+    reader_closed t
+
+  let test_goaway_error () =
+    let connection_errors = ref [] in
+    let t =
+      create_and_handle_preface
+        ~error_handler:(fun e -> connection_errors := e :: !connection_errors)
+        ()
+    in
+    let errors1 = ref [] and errors3 = ref [] in
+    let body1, _ = post t errors1 in
+    let _body3, _ = post t errors3 in
+    let (_ : Frame.t list) = written_frames t in
+    read_frames
+      t
+      [ goaway_frame ~debug_data:"debug" 1l Error_code.InternalError ];
+    Alcotest.(check (list error_testable))
+      "The connection error handler is called"
+      [ `Protocol_error (Error_code.InternalError, "debug") ]
+      !connection_errors;
+    Alcotest.(check (list error_testable))
+      "Stream 3 was not processed"
+      [ refused ]
+      !errors3;
+    Alcotest.(check (list error_testable))
+      "Stream 1 fails with the error code"
+      [ `Protocol_error (Error_code.InternalError, "debug") ]
+      !errors1;
+    Alcotest.(check bool)
+      "Stream 1's body is closed"
+      true
+      (Body.Writer.is_closed body1);
+    check_frames
+      "GOAWAY"
+      [ go_away_frame_written 3l Error_code.InternalError ]
+      t;
+    writer_closed t;
+    reader_closed t
+
+  let test_goaway_twice () =
+    let t = create_and_handle_preface () in
+    let errors1 = ref [] and errors3 = ref [] in
+    let body1, _ = post t errors1 in
+    let _body3, _ = post t errors3 in
+    let (_ : Frame.t list) = written_frames t in
+    (* From RFC7540§6.8:
+     *   A server that is attempting to gracefully shut down a connection
+     *   SHOULD send an initial GOAWAY frame with the last stream identifier
+     *   set to 2^31-1 and a NO_ERROR code. *)
+    read_frames t [ goaway_frame Stream_identifier.max_stream_id NoError ];
+    Alcotest.(check (list error_testable)) "Stream 1 goes on" [] !errors1;
+    Alcotest.(check (list error_testable)) "Stream 3 goes on" [] !errors3;
+    let errors5 = ref [] in
+    let _body5, _ = post t errors5 in
+    Alcotest.(check int) "A new request is refused" 1 (List.length !errors5);
+    ready_to_read t;
+    writer_yielded t;
+    read_frames t [ goaway_frame 1l NoError ];
+    Alcotest.(check (list error_testable)) "Stream 1 goes on" [] !errors1;
+    Alcotest.(check (list error_testable))
+      "Stream 3 was not processed"
+      [ refused ]
+      !errors3;
+    (* The last stream identifier can't increase. *)
+    read_frames t [ goaway_frame 3l NoError ];
+    ready_to_read t;
+    writer_yielded t;
+    cancel_request t body1;
+    check_frames
+      "RST_STREAM, then GOAWAY"
+      [ rst_stream_frame Error_code.Cancel
+      ; go_away_frame_written 3l Error_code.NoError
+      ]
+      t;
+    writer_closed t;
+    reader_closed t
+
   let suite =
     [ "initial reader state", `Quick, test_initial_reader_state
     ; "set up client connection", `Quick, test_set_up_connection
@@ -2244,6 +2515,18 @@ module Client_connection_tests = struct
     ; ( "cancel a request while reading its response body"
       , `Quick
       , test_cancel_request_in_read_callback )
+    ; ( "GOAWAY with NO_ERROR lets processed streams complete"
+      , `Quick
+      , test_goaway_no_error )
+    ; ( "GOAWAY with NO_ERROR, no stream processed"
+      , `Quick
+      , test_goaway_no_error_no_stream_left )
+    ; ( "GOAWAY, then a response ends before its request body"
+      , `Quick
+      , test_goaway_response_ends_first )
+    ; "GOAWAY on an idle connection", `Quick, test_goaway_idle_connection
+    ; "GOAWAY with an error code", `Quick, test_goaway_error
+    ; "GOAWAY twice", `Quick, test_goaway_twice
     ]
 end
 
