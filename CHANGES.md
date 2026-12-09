@@ -1,3 +1,10 @@
+Unreleased
+--------------
+
+- h2 (client): close a stream whose response ends while its request body is
+  still being sent, once the request body ends. Such a stream used to stay
+  open until the connection closed.
+
 0.13.0 2024-09-04
 --------------
 

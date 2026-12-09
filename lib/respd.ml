@@ -51,6 +51,7 @@ type response_info =
   ; response_body : Body.Reader.t
   ; mutable response_body_bytes : int64
   ; mutable trailers_parser : Stream.partial_headers option
+  ; mutable end_stream_received : bool
   }
 
 type trailers_handler = Headers.t -> unit
@@ -79,6 +80,7 @@ let create_active_response response response_body =
     ; response_body
     ; response_body_bytes = Int64.zero
     ; trailers_parser = None
+    ; end_stream_received = false
     }
 
 let response_body_exn (t : t) =
@@ -100,10 +102,10 @@ let close_stream (t : t) =
   | Active (HalfClosed _, _) ->
     (* easy case, just transition to the closed state. *)
     Stream.finish_stream t Finished
-  | Active (Open _, _) ->
-    (* Still not done sending, reset stream with no error? *)
-    (* TODO: *)
-    ()
+  | Active (Open (ActiveMessage response_info), _) ->
+    (* Still sending the request: the stream is "half-closed (remote)", and
+     * closes when the request body ends, see {!flush_request_body}. *)
+    response_info.end_stream_received <- true
   | _ -> ()
 
 let _report_error (t : t) ?response_body (error : error) error_code =
@@ -173,7 +175,14 @@ let flush_request_body (t : t) ~max_bytes =
           t.id
       in
       Writer.schedule_data t.writer frame_info ~len:0 Bigstringaf.empty;
-      t.state <- Active (HalfClosed active_state, s);
+      (match active_state with
+      | ActiveMessage { end_stream_received = true; _ } ->
+        (* From RFC7540§5.1:
+         *   half-closed (remote): [...] A stream can transition from this
+         *   state to "closed" by sending a frame that contains an END_STREAM
+         *   flag [...]. *)
+        Stream.finish_stream t Finished
+      | _ -> t.state <- Active (HalfClosed active_state, s));
       0)
     else (* not closed and no pending output *)
       0

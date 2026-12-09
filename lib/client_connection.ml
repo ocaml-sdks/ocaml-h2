@@ -643,7 +643,7 @@ let process_data_frame t { Frame.frame_header; _ } bstr =
             Faraday.schedule_bigstring faraday bstr;
             if end_stream then Body.Reader.close response_body);
           Respd.flush_response_body descriptor;
-          if end_stream && not (Respd.requires_output descriptor)
+          if end_stream
           then
             (* From RFC7540§6.1:
              *   When set, bit 0 indicates that this frame is the last that
@@ -652,8 +652,9 @@ let process_data_frame t { Frame.frame_header; _ } bstr =
              *   "half-closed" states or the "closed" state (Section 5.1).
              *
              * Transition to the "closed" state if this is the last DATA frame
-             * that the server will send and we're done sending. *)
-            Stream.finish_stream descriptor Finished)
+             * that the server will send and we're done sending, otherwise
+             * once we are. *)
+            Respd.close_stream descriptor)
     | Idle ->
       (* From RFC7540§5.1:
        *   idle: [...] Receiving any frame other than HEADERS or PRIORITY on

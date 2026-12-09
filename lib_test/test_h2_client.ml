@@ -761,6 +761,64 @@ module Client_connection_tests = struct
       true
       (match Scheduler.find t.streams 1l with Some _ -> false | None -> true)
 
+  (* The response ends while the request body is still open: the stream is
+   * closed once the request body ends too. *)
+  let test_response_ends_before_request ~response_body () =
+    let t = create_and_handle_preface () in
+    let request = Request.create ~scheme:"http" `POST "/" in
+    let request_body =
+      Client_connection.request
+        t
+        request
+        ~flush_headers_immediately:true
+        ~error_handler:default_error_handler
+        ~response_handler:(fun _ _ -> ())
+    in
+    flush_request t;
+    let stream = opt_exn (Scheduler.find t.streams 1l) in
+    let hpack_encoder = Hpack.Encoder.create 4096 in
+    if response_body
+    then (
+      read_response
+        t
+        hpack_encoder
+        ~flags:Flags.(default_flags |> set_end_header)
+        (Response.create `OK);
+      read_response_body t "response")
+    else read_response t hpack_encoder (Response.create `OK);
+    Alcotest.(check bool)
+      "The stream is still open: the request body has not ended"
+      true
+      (match stream.Stream.state with Active _ -> true | _ -> false);
+    Body.Writer.write_string request_body "request";
+    Body.Writer.close request_body;
+    let frames, lenv = flush_pending_writes t in
+    report_write_result t (`Ok lenv);
+    let end_stream =
+      List.exists
+        (fun { Frame.frame_header = { Frame.flags; stream_id; _ }; _ } ->
+           stream_id = 1l && Flags.test_end_stream flags)
+        frames
+    in
+    let end_stream =
+      end_stream
+      ||
+      let frames, lenv = flush_pending_writes t in
+      report_write_result t (`Ok lenv);
+      List.exists
+        (fun { Frame.frame_header = { Frame.flags; _ }; _ } ->
+           Flags.test_end_stream flags)
+        frames
+    in
+    Alcotest.(check bool) "The request body ends with END_STREAM" true end_stream;
+    Alcotest.(check bool)
+      "The stream is closed"
+      true
+      (match stream.Stream.state with
+       | Closed { reason = Finished; _ } -> true
+       | _ -> false);
+    writer_yielded t
+
   let test_ping () =
     let t = create_and_handle_preface () in
     let ping_handler1_called = ref false in
@@ -1606,6 +1664,12 @@ module Client_connection_tests = struct
       , test_continuation_frame_other_stream )
     ; "push handler successful response", `Quick, test_push_handler_success
     ; "push handler cancels push", `Quick, test_push_handler_cancel
+    ; ( "response ends before the request body"
+      , `Quick
+      , test_response_ends_before_request ~response_body:true )
+    ; ( "response without body ends before the request body"
+      , `Quick
+      , test_response_ends_before_request ~response_body:false )
     ; "ping", `Quick, test_ping
     ; ( "stream level error handler called on RST_STREAM frames"
       , `Quick
