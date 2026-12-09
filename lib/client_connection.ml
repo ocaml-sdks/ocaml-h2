@@ -67,6 +67,9 @@ type t =
   ; mutable max_pushed_stream_id : Stream_identifier.t
   ; mutable current_server_streams : int
   ; mutable receiving_headers_for_stream : Stream_identifier.t option
+    (* The header block being received is for a stream that we reset or that
+     * no longer exists: it is decoded, then dropped. *)
+  ; mutable discarding_headers : Stream.partial_headers option
   ; mutable did_send_go_away : bool
   ; mutable unacked_settings : int
   ; pending_pings : ((unit, [ `EOF ]) result -> unit) Queue.t
@@ -306,7 +309,13 @@ let handle_response_headers t stream ~end_stream active_request headers =
             ~done_reading:(fun len ->
               let len = Int32.of_int len in
               send_window_update t t.streams len;
-              send_window_update t stream len)
+              match respd.state with
+              | Closed { reason = ResetByUs _ | ResetByThem _; _ } ->
+                (* From RFC7540§5.1:
+                 *   closed: [...] An endpoint MUST NOT send frames other than
+                 *   PRIORITY on a closed stream. *)
+                ()
+              | _ -> send_window_update t stream len)
       in
       let new_response_state =
         Respd.create_active_response response response_body
@@ -415,8 +424,9 @@ let handle_headers_block
         handle_headers t ~end_stream stream headers
       else if Headers.trailers_valid headers
       then (
-        Respd.deliver_trailer_headers respd headers;
+        (* Before the trailers handler, which may cancel the request. *)
         let response_body = Respd.response_body_exn respd in
+        Respd.deliver_trailer_headers respd headers;
         Body.Reader.close response_body)
       else
         (* From RFC7540§8.1.2.1:
@@ -503,6 +513,44 @@ let process_trailer_headers t stream active_response frame_header headers_block 
     (* trailer headers: RFC7230§4.4 *)
     handle_trailer_headers t stream partial_headers flags headers_block
 
+(* From RFC7540§5.1:
+ *   closed: [...] An endpoint that sends a RST_STREAM frame on a stream that
+ *   is in the "open" or "half-closed (local)" state could receive any type of
+ *   frame. [...] An endpoint MUST minimally process and then discard any
+ *   frames it receives in this state. This means updating header compression
+ *   state for HEADERS and PUSH_PROMISE frames.
+ *
+ * Decodes a header block (fragment) for such a stream, and drops the
+ * headers. *)
+let discard_headers_block t partial_headers flags headers_block =
+  let open AB in
+  let parse_state' =
+    AB.feed partial_headers.Stream.parse_state (`Bigstring headers_block)
+  in
+  if Flags.test_end_header flags
+  then (
+    t.receiving_headers_for_stream <- None;
+    t.discarding_headers <- None;
+    match AB.feed parse_state' `Eof with
+    | Done (_, Ok _headers) -> ()
+    (* From RFC7540§4.3:
+     *   A decoding error in a header block MUST be treated as a connection
+     *   error (Section 5.4.1) of type COMPRESSION_ERROR. *)
+    | Done (_, Error _) | Partial _ ->
+      report_connection_error t Error_code.CompressionError
+    | Fail (_, _, message) ->
+      report_connection_error t ~reason:message Error_code.CompressionError)
+  else partial_headers.parse_state <- parse_state'
+
+let discard_headers_frame t frame_header headers_block =
+  let { Frame.flags; stream_id; _ } = frame_header in
+  let partial_headers = create_partial_headers t flags headers_block in
+  if not (Flags.test_end_header flags)
+  then (
+    t.receiving_headers_for_stream <- Some stream_id;
+    t.discarding_headers <- Some partial_headers);
+  discard_headers_block t partial_headers flags headers_block
+
 let process_headers_frame t { Frame.frame_header; _ } headers_block =
   let { Frame.stream_id; _ } = frame_header in
   match Scheduler.get_node t.streams stream_id with
@@ -513,10 +561,14 @@ let process_headers_frame t { Frame.frame_header; _ } headers_block =
      *
      * However, if the stream identifer is greater than the largest stream
      * identifier we have produced, they should know better. In this case,
-     * send an RST_STREAM. *)
+     * send an RST_STREAM.
+     *
+     * In both cases, the header block is decoded to keep the decoding context
+     * in sync with the server's encoding context. *)
+    discard_headers_frame t frame_header headers_block;
     if
       Stream_identifier.(
-        stream_id >= t.current_stream_id && is_request stream_id)
+        stream_id > t.current_stream_id && is_request stream_id)
     then report_stream_error t stream_id Error_code.StreamClosed
   | Some (Scheduler.Stream { descriptor; _ } as stream) ->
     (match descriptor.state with
@@ -550,13 +602,20 @@ let process_headers_frame t { Frame.frame_header; _ } headers_block =
         active_response
         frame_header
         headers_block;
-      Stream.finish_stream descriptor Finished
+      (match descriptor.state with
+      | Closed _ ->
+        (* The request was cancelled from the trailers handler. *)
+        ()
+      | _ -> Stream.finish_stream descriptor Finished)
     | Closed { reason = ResetByThem _; _ } ->
       (* From RFC7540§5.1:
        *   closed: [...] An endpoint that receives any frame other than
        *   PRIORITY after receiving a RST_STREAM MUST treat that as a
        *   stream error (Section 5.4.2) of type STREAM_CLOSED. *)
       report_stream_error t stream_id Error_code.StreamClosed
+    | Closed { reason = ResetByUs _; _ } ->
+      (* The response may have been in flight when we reset the stream. *)
+      discard_headers_frame t frame_header headers_block
     (* From RFC7540§5.1:
      *   reserved (local): [...] Receiving any type of frame other than
      *   RST_STREAM, PRIORITY, or WINDOW_UPDATE on a stream in this state
@@ -662,13 +721,17 @@ let process_data_frame t { Frame.frame_header; _ } bstr =
        *   (Section 5.4.1) of type PROTOCOL_ERROR. *)
       report_connection_error t Error_code.ProtocolError
     (* This is technically in the half-closed (local) state *)
-    | Closed { reason = ResetByUs NoError; _ } ->
+    | Closed { reason = ResetByUs _; _ } ->
       (* From RFC7540§6.9:
        *   A receiver that receives a flow-controlled frame MUST always
        *   account for its contribution against the connection flow-control
        *   window, unless the receiver treats this as a connection error
        *   (Section 5.4.1). This is necessary even if the frame is in
-       *   error. *)
+       *   error.
+       *
+       * The frame may have been in flight when we reset the stream: it is
+       * dropped, and its bytes given back to the connection's window. *)
+      Scheduler.deduct_inflow t.streams payload_len32;
       send_window_update t t.streams payload_len32
     (* From RFC7540§6.4:
      *   [...] after sending the RST_STREAM, the sending endpoint MUST be
@@ -695,6 +758,11 @@ let process_data_frame t { Frame.frame_header; _ } bstr =
        *   a stream in this state MUST be treated as a connection error
        *   (Section 5.4.1) of type PROTOCOL_ERROR. *)
       report_connection_error t Error_code.ProtocolError
+    else (
+      (* A closed stream that is no longer tracked: the frame is dropped,
+       * and its bytes given back to the connection's window (see above). *)
+      Scheduler.deduct_inflow t.streams payload_len32;
+      send_window_update t t.streams payload_len32)
 
 let on_close_stream t id ~active closed =
   if active
@@ -1138,8 +1206,12 @@ let process_window_update_frame t { Frame.frame_header; _ } window_increment =
 
 let process_continuation_frame t { Frame.frame_header; _ } headers_block =
   let { Frame.stream_id; flags; _ } = frame_header in
-  match Scheduler.get_node t.streams stream_id with
-  | Some (Scheduler.Stream { descriptor; _ } as stream) ->
+  match t.discarding_headers, Scheduler.get_node t.streams stream_id with
+  | Some partial_headers, _ ->
+    (* [frame_handler] checked that the frame continues the header block being
+     * received. *)
+    discard_headers_block t partial_headers flags headers_block
+  | None, Some (Scheduler.Stream { descriptor; _ } as stream) ->
     (match descriptor.state with
     | Active
         ( ( Open (PartialHeaders partial_headers)
@@ -1163,7 +1235,7 @@ let process_continuation_frame t { Frame.frame_header; _ } headers_block =
        *   modify connection state (such as the state maintained for header
        *   compression (Section 4.3) or flow control). *)
       report_connection_error t Error_code.ProtocolError)
-  | None ->
+  | None, None ->
     (* From RFC7540§6.10:
      *   A CONTINUATION frame MUST be preceded by a HEADERS, PUSH_PROMISE or
      *   CONTINUATION frame without the END_HEADERS flag set. A recipient that
@@ -1246,6 +1318,7 @@ let create ?(config = Config.default) ?push_handler ~error_handler () =
       ; max_pushed_stream_id = 0l
       ; current_server_streams = 0
       ; receiving_headers_for_stream = None
+      ; discarding_headers = None
       ; did_send_go_away = false
       ; unacked_settings = 0
       ; pending_pings = Queue.create ()
@@ -1415,6 +1488,48 @@ let request
    * state once it verifies that there's no more data to send for the
    * stream. *)
   request_body
+
+let cancel_request t ?(error_code = Error_code.Cancel) request_body =
+  let exception Found of Respd.t in
+  match
+    Scheduler.iter
+      ~f:(fun (Stream { descriptor; _ }) ->
+        match descriptor.state with
+        | Active (_, s) when s.Respd.request_body == request_body ->
+          raise_notrace (Found descriptor)
+        | _ -> ())
+      t.streams
+  with
+  | () ->
+    (* The stream is closed already, or isn't one of this connection's. *)
+    ()
+  | exception Found respd ->
+    (* From RFC7540§7:
+     *   CANCEL (0x8): Used by the endpoint to indicate that the stream is no
+     *   longer needed.
+     *
+     * The bytes of the response that the application won't read are given
+     * back to the connection's flow-control window. *)
+    (match t.receiving_headers_for_stream, respd.state with
+    | ( Some stream_id
+      , Active
+          ( ( Open (PartialHeaders partial_headers)
+            | HalfClosed (PartialHeaders partial_headers)
+            | Open (ActiveMessage { trailers_parser = Some partial_headers; _ })
+            | HalfClosed
+                (ActiveMessage { trailers_parser = Some partial_headers; _ }) )
+          , _ ) )
+      when Stream_identifier.(stream_id === respd.id) ->
+      (* The rest of the header block being received will be discarded. *)
+      t.discarding_headers <- Some partial_headers
+    | _ -> ());
+    let dropped = Respd.close_and_drain_bodies respd in
+    send_window_update t t.streams (Int32.of_int dropped);
+    Stream.reset_stream respd error_code;
+    (* The writer yields after a request whose headers are not flushed
+     * immediately: they go out with the RST_STREAM frame. *)
+    Writer.unyield t.writer;
+    Writer.wakeup t.writer
 
 (* XXX: we store PING callbacks in FIFO order. Would it ever be the case that
  * the receipt of a PING frame acknowledges a later callback? If so, we'd need

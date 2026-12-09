@@ -1642,6 +1642,506 @@ module Client_connection_tests = struct
       ~on_eof:(fun () -> did_eof := true);
     Alcotest.(check bool) "on_eof called" true !did_eof
 
+  (* Frame types and stream identifiers of the frames written next. *)
+  let written_frames t =
+    let frames, lenv = flush_pending_writes t in
+    report_write_result t (`Ok lenv);
+    frames
+
+  let frame_summary frames =
+    List.map
+      (fun { Frame.frame_header; frame_payload } ->
+         let { Frame.frame_type; stream_id; _ } = frame_header in
+         let payload =
+           match frame_payload with
+           | Frame.RSTStream e -> Format.asprintf " %a" Error_code.pp_hum e
+           | WindowUpdate n -> Printf.sprintf " +%ld" n
+           | Data bs -> Printf.sprintf " %S" (bs_to_string bs)
+           | _ -> ""
+         in
+         Printf.sprintf
+           "%d on %ld%s"
+           (Frame.FrameType.serialize frame_type)
+           stream_id
+           payload)
+      frames
+
+  let check_frames msg expected t =
+    Alcotest.(check (list string))
+      msg
+      expected
+      (frame_summary (written_frames t))
+
+  let rst_stream_frame ?(stream_id = 1l) error_code =
+    Printf.sprintf
+      "%d on %ld %s"
+      (Frame.FrameType.serialize RSTStream)
+      stream_id
+      (Format.asprintf "%a" Error_code.pp_hum error_code)
+
+  let window_update_frame ?(stream_id = 0l) n =
+    Printf.sprintf
+      "%d on %ld +%d"
+      (Frame.FrameType.serialize WindowUpdate)
+      stream_id
+      n
+
+  let headers_testable = Alcotest.of_pp Headers.pp_hum
+
+  (* Two requests, on streams 1 and 3; stream 1's error handler must not be
+   * called. *)
+  let two_requests t =
+    let request = Request.create ~scheme:"http" `GET "/" in
+    let responses = ref [] in
+    let response_handler id response body =
+      responses := (id, response, body) :: !responses
+    in
+    let body1 =
+      Client_connection.request
+        t
+        request
+        ~flush_headers_immediately:true
+        ~error_handler:default_error_handler
+        ~response_handler:(response_handler 1)
+    in
+    let body3 =
+      Client_connection.request
+        t
+        request
+        ~flush_headers_immediately:true
+        ~error_handler:default_error_handler
+        ~response_handler:(response_handler 3)
+    in
+    let frames = written_frames t in
+    Alcotest.(check int) "HEADERS for both requests" 2 (List.length frames);
+    writer_yielded t;
+    body1, body3, responses
+
+  let read_body body =
+    let data = Buffer.create 16 and eof = ref false in
+    let rec read () =
+      Body.Reader.schedule_read
+        body
+        ~on_eof:(fun () -> eof := true)
+        ~on_read:(fun bs ~off ~len ->
+          Buffer.add_string data (Bigstringaf.substring bs ~off ~len);
+          read ())
+    in
+    read ();
+    data, eof
+
+  (* A response on stream 3, after the server sent frames for stream 1 that
+   * the client discarded: its headers use the encoder's dynamic table, filled
+   * by the discarded HEADERS frame. *)
+  let check_stream_3_after_discarded_frames t hpack_encoder responses =
+    let response_headers = Headers.of_list [ "x-late", "header" ] in
+    read_response
+      t
+      hpack_encoder
+      ~stream_id:3l
+      ~flags:Flags.(default_flags |> set_end_header)
+      (Response.create ~headers:response_headers `OK);
+    ready_to_read t;
+    match !responses with
+    | (3, response, body) :: _ ->
+      Alcotest.(check headers_testable)
+        "Stream 3's response headers are decoded right"
+        Headers.(
+          add_list (of_list [ ":status", "200" ]) (to_list response_headers))
+        response.Response.headers;
+      let data, eof = read_body body in
+      read_response_body t ~stream_id:3l "body of 3";
+      Alcotest.(check string)
+        "Stream 3's response body"
+        "body of 3"
+        (Buffer.contents data);
+      Alcotest.(check bool) "Stream 3's response body ended" true !eof
+    | _ -> Alcotest.fail "Expected a response on stream 3"
+
+  let test_cancel_request () =
+    let t = create_and_handle_preface () in
+    let body1, _body3, responses = two_requests t in
+    Body.Writer.write_string body1 "unsent";
+    let flushed = ref None in
+    Body.Writer.flush body1 (fun r -> flushed := Some r);
+    cancel_request t body1;
+    Alcotest.(check bool)
+      "The pending flush is called with `Closed"
+      true
+      (!flushed = Some `Closed);
+    Alcotest.(check bool)
+      "The request body is closed"
+      true
+      (Body.Writer.is_closed body1);
+    check_frames
+      "RST_STREAM CANCEL on stream 1, and no DATA"
+      [ rst_stream_frame Error_code.Cancel ]
+      t;
+    writer_yielded t;
+    cancel_request t body1;
+    writer_yielded t;
+    (* The server sent a response before it got the RST_STREAM frame. *)
+    let hpack_encoder = Hpack.Encoder.create 4096 in
+    read_response
+      t
+      hpack_encoder
+      ~flags:Flags.(default_flags |> set_end_header)
+      (Response.create ~headers:(Headers.of_list [ "x-late", "header" ]) `OK);
+    ready_to_read t;
+    Alcotest.(check int)
+      "No response handler called"
+      0
+      (List.length !responses);
+    read_response_body t ~flags:Flags.default_flags "late";
+    ready_to_read t;
+    check_frames
+      "The bytes of the DATA frame go back to the connection's window"
+      [ window_update_frame 4 ]
+      t;
+    read_frames
+      t
+      [ { Frame.frame_header =
+            { payload_length = 0
+            ; stream_id = 1l
+            ; flags = Flags.default_flags
+            ; frame_type = RSTStream
+            }
+        ; frame_payload = Frame.RSTStream Error_code.Cancel
+        }
+      ];
+    ready_to_read t;
+    writer_yielded t;
+    check_stream_3_after_discarded_frames t hpack_encoder responses
+
+  let test_cancel_request_late_frames_after_cleanup () =
+    let t = create_and_handle_preface () in
+    let body1, _body3, responses = two_requests t in
+    cancel_request t body1;
+    check_frames
+      "RST_STREAM CANCEL on stream 1"
+      [ rst_stream_frame Error_code.Cancel ]
+      t;
+    for _ = 1 to Stream.initial_ttl + 1 do
+      ready_to_read t
+    done;
+    Alcotest.(check bool)
+      "Stream 1 is no longer tracked"
+      true
+      (Scheduler.find t.streams 1l = None);
+    let hpack_encoder = Hpack.Encoder.create 4096 in
+    read_response
+      t
+      hpack_encoder
+      ~flags:Flags.(default_flags |> set_end_header)
+      (Response.create ~headers:(Headers.of_list [ "x-late", "header" ]) `OK);
+    read_response_body t ~flags:Flags.default_flags "late";
+    ready_to_read t;
+    check_frames
+      "The bytes of the DATA frame go back to the connection's window"
+      [ window_update_frame 4 ]
+      t;
+    check_stream_3_after_discarded_frames t hpack_encoder responses
+
+  let test_cancel_request_in_continuation () =
+    let t = create_and_handle_preface () in
+    let body1, _body3, responses = two_requests t in
+    let hpack_encoder = Hpack.Encoder.create 4096 in
+    let headers =
+      { Frame.frame_header =
+          { payload_length = 0
+          ; stream_id = 1l
+          ; flags = Flags.default_flags
+          ; frame_type = Headers
+          }
+      ; frame_payload =
+          Frame.Headers
+            ( Priority.default_priority
+            , encode_headers
+                hpack_encoder
+                Headers.(of_list [ ":status", "200" ]) )
+      }
+    in
+    let continuation =
+      { Frame.frame_header =
+          { headers.frame_header with
+            flags = Flags.(default_flags |> set_end_header)
+          ; frame_type = Continuation
+          }
+      ; frame_payload =
+          Frame.Continuation
+            (encode_headers
+               hpack_encoder
+               Headers.(of_list [ "x-late", "header" ]))
+      }
+    in
+    read_frames t [ headers ];
+    cancel_request t body1;
+    read_frames t [ continuation ];
+    ready_to_read t;
+    Alcotest.(check int)
+      "No response handler called"
+      0
+      (List.length !responses);
+    check_frames
+      "RST_STREAM CANCEL on stream 1"
+      [ rst_stream_frame Error_code.Cancel ]
+      t;
+    check_stream_3_after_discarded_frames t hpack_encoder responses
+
+  let test_cancel_request_with_data_in_flight () =
+    let t = create_and_handle_preface () in
+    let request = Request.create ~scheme:"http" `POST "/" in
+    let body =
+      Client_connection.request
+        t
+        request
+        ~flush_headers_immediately:true
+        ~error_handler:default_error_handler
+        ~response_handler:(fun _ _ -> assert false)
+    in
+    flush_request t;
+    Body.Writer.write_string body "hello";
+    let flushed = ref None in
+    Body.Writer.flush body (fun r -> flushed := Some r);
+    let frames, lenv = flush_pending_writes t in
+    Alcotest.(check (list string))
+      "DATA frame being written"
+      [ Printf.sprintf "%d on 1 \"hello\"" (Frame.FrameType.serialize Data) ]
+      (frame_summary frames);
+    cancel_request t body;
+    Alcotest.(check bool)
+      "The pending flush is called with `Closed"
+      true
+      (!flushed = Some `Closed);
+    report_write_result t (`Ok lenv);
+    check_frames
+      "RST_STREAM CANCEL on stream 1"
+      [ rst_stream_frame Error_code.Cancel ]
+      t;
+    writer_yielded t
+
+  let test_cancel_request_unread_response_body () =
+    let t = create_and_handle_preface () in
+    let body1, _body3, responses = two_requests t in
+    let hpack_encoder = Hpack.Encoder.create 4096 in
+    read_response
+      t
+      hpack_encoder
+      ~flags:Flags.(default_flags |> set_end_header)
+      (Response.create `OK);
+    read_response_body t ~flags:Flags.default_flags "unread";
+    let response_body =
+      match !responses with
+      | [ (1, _, body) ] -> body
+      | _ -> Alcotest.fail "Expected a response on stream 1"
+    in
+    let eof = ref false in
+    cancel_request t body1 ~error_code:Error_code.InternalError;
+    check_frames
+      "The unread bytes go back to the connection's window, then RST_STREAM"
+      [ window_update_frame 6; rst_stream_frame Error_code.InternalError ]
+      t;
+    Body.Reader.schedule_read
+      response_body
+      ~on_eof:(fun () -> eof := true)
+      ~on_read:(fun _ ~off:_ ~len:_ -> Alcotest.fail "Expected no data");
+    Alcotest.(check bool) "The response body is closed" true !eof;
+    check_stream_3_after_discarded_frames t hpack_encoder responses
+
+  let test_cancel_request_scheduled_read () =
+    let t = create_and_handle_preface () in
+    let body1, _body3, responses = two_requests t in
+    let hpack_encoder = Hpack.Encoder.create 4096 in
+    read_response
+      t
+      hpack_encoder
+      ~flags:Flags.(default_flags |> set_end_header)
+      (Response.create `OK);
+    let data, eof =
+      match !responses with
+      | [ (1, _, body) ] -> read_body body
+      | _ -> Alcotest.fail "Expected a response on stream 1"
+    in
+    read_response_body t ~flags:Flags.default_flags "read";
+    Alcotest.(check string) "The data was read" "read" (Buffer.contents data);
+    check_frames
+      "WINDOW_UPDATE frames for the bytes read"
+      [ window_update_frame 4; window_update_frame ~stream_id:1l 4 ]
+      t;
+    cancel_request t body1;
+    Alcotest.(check bool) "The scheduled read gets EOF" true !eof;
+    check_frames
+      "RST_STREAM CANCEL on stream 1"
+      [ rst_stream_frame Error_code.Cancel ]
+      t
+
+  let test_cancel_request_headers_not_flushed () =
+    let t = create_and_handle_preface () in
+    let request = Request.create ~scheme:"http" `GET "/" in
+    let body =
+      Client_connection.request
+        t
+        request
+        ~flush_headers_immediately:false
+        ~error_handler:default_error_handler
+        ~response_handler:(fun _ _ -> ())
+    in
+    cancel_request t body;
+    check_frames
+      "The HEADERS frame goes out, then RST_STREAM"
+      [ Printf.sprintf "%d on 1" (Frame.FrameType.serialize Headers)
+      ; rst_stream_frame Error_code.Cancel
+      ]
+      t;
+    writer_yielded t
+
+  let check_reset_by_us t =
+    match Scheduler.find t.streams 1l with
+    | Some { Stream.state = Closed { reason = ResetByUs Cancel; _ }; _ } -> ()
+    | _ -> Alcotest.fail "Expected stream 1 to be reset by the client"
+
+  let test_cancel_request_in_trailers_handler () =
+    let t = create_and_handle_preface () in
+    let request = Request.create ~scheme:"http" `POST "/" in
+    let body = ref None in
+    let trailers_handler _ = cancel_request t (opt_exn !body) in
+    body :=
+      Some
+        (Client_connection.request
+           t
+           request
+           ~flush_headers_immediately:true
+           ~trailers_handler
+           ~error_handler:default_error_handler
+           ~response_handler:(fun _ _ -> ()));
+    flush_request t;
+    let hpack_encoder = Hpack.Encoder.create 4096 in
+    read_response
+      t
+      hpack_encoder
+      ~flags:Flags.(default_flags |> set_end_header)
+      (Response.create `OK);
+    let writer = Writer.create 4096 in
+    Writer.write_response_trailers
+      writer
+      hpack_encoder
+      (Writer.make_frame_info
+         ~flags:Flags.(default_flags |> set_end_stream |> set_end_header)
+         1l)
+      (Headers.of_list [ "grpc-status", "0" ]);
+    let trailers = Faraday.serialize_to_bigstring (Writer.faraday writer) in
+    let len = Bigstringaf.length trailers in
+    Alcotest.(check int) "Read the trailers" len (read t trailers ~off:0 ~len);
+    ready_to_read t;
+    check_reset_by_us t;
+    check_frames
+      "RST_STREAM CANCEL on stream 1"
+      [ rst_stream_frame Error_code.Cancel ]
+      t;
+    writer_yielded t
+
+  let test_cancel_request_in_response_handler ~end_stream () =
+    let t = create_and_handle_preface () in
+    let request = Request.create ~scheme:"http" `POST "/" in
+    let body = ref None in
+    let eof = ref false in
+    let response_handler _ response_body =
+      cancel_request t (opt_exn !body);
+      Body.Reader.schedule_read
+        response_body
+        ~on_eof:(fun () -> eof := true)
+        ~on_read:(fun _ ~off:_ ~len:_ -> Alcotest.fail "Expected EOF")
+    in
+    body :=
+      Some
+        (Client_connection.request
+           t
+           request
+           ~flush_headers_immediately:true
+           ~error_handler:default_error_handler
+           ~response_handler);
+    flush_request t;
+    let hpack_encoder = Hpack.Encoder.create 4096 in
+    read_response
+      t
+      hpack_encoder
+      ~flags:
+        (if end_stream
+         then Flags.(default_flags |> set_end_stream |> set_end_header)
+         else Flags.(default_flags |> set_end_header))
+      (Response.create `OK);
+    if not end_stream then read_response_body t "late";
+    ready_to_read t;
+    Alcotest.(check bool) "The response body is at EOF" true !eof;
+    check_reset_by_us t;
+    check_frames
+      "RST_STREAM CANCEL on stream 1"
+      (rst_stream_frame Error_code.Cancel
+       :: (if end_stream then [] else [ window_update_frame 4 ]))
+      t;
+    writer_yielded t
+
+  let test_cancel_request_in_read_callback () =
+    let t = create_and_handle_preface () in
+    let request = Request.create ~scheme:"http" `POST "/" in
+    let body = ref None in
+    let reads = ref [] in
+    let response_handler _ response_body =
+      Body.Reader.schedule_read
+        response_body
+        ~on_eof:(fun () -> reads := "eof" :: !reads)
+        ~on_read:(fun bs ~off ~len ->
+          reads := Bigstringaf.substring bs ~off ~len :: !reads;
+          cancel_request t (opt_exn !body))
+    in
+    body :=
+      Some
+        (Client_connection.request
+           t
+           request
+           ~flush_headers_immediately:true
+           ~error_handler:default_error_handler
+           ~response_handler);
+    flush_request t;
+    let hpack_encoder = Hpack.Encoder.create 4096 in
+    read_response
+      t
+      hpack_encoder
+      ~flags:Flags.(default_flags |> set_end_header)
+      (Response.create `OK);
+    read_response_body t "response";
+    ready_to_read t;
+    Alcotest.(check (list string))
+      "The body was read, then cancelled"
+      [ "response" ]
+      (List.rev !reads);
+    check_reset_by_us t;
+    check_frames
+      "RST_STREAM CANCEL on stream 1, then the bytes read go back to the \
+       connection's window only"
+      [ rst_stream_frame Error_code.Cancel; window_update_frame 8 ]
+      t;
+    writer_yielded t
+
+  let test_cancel_request_after_end () =
+    let t = create_and_handle_preface () in
+    let request = Request.create ~scheme:"http" `GET "/" in
+    let body =
+      Client_connection.request
+        t
+        request
+        ~flush_headers_immediately:true
+        ~error_handler:default_error_handler
+        ~response_handler:(fun _ _ -> ())
+    in
+    flush_request t;
+    Body.Writer.close body;
+    flush_request t;
+    let hpack_encoder = Hpack.Encoder.create 4096 in
+    read_response t hpack_encoder (Response.create `OK);
+    cancel_request t body;
+    writer_yielded t
+
   let suite =
     [ "initial reader state", `Quick, test_initial_reader_state
     ; "set up client connection", `Quick, test_set_up_connection
@@ -1712,6 +2212,38 @@ module Client_connection_tests = struct
     ; ( "schedule read when data is already available"
       , `Quick
       , test_schedule_read_with_data_available )
+    ; "cancel a request", `Quick, test_cancel_request
+    ; ( "cancel a request, late frames after cleanup"
+      , `Quick
+      , test_cancel_request_late_frames_after_cleanup )
+    ; ( "cancel a request between HEADERS and CONTINUATION"
+      , `Quick
+      , test_cancel_request_in_continuation )
+    ; ( "cancel a request with DATA being written"
+      , `Quick
+      , test_cancel_request_with_data_in_flight )
+    ; ( "cancel a request with an unread response body"
+      , `Quick
+      , test_cancel_request_unread_response_body )
+    ; ( "cancel a request with a scheduled read"
+      , `Quick
+      , test_cancel_request_scheduled_read )
+    ; "cancel a request after it ended", `Quick, test_cancel_request_after_end
+    ; ( "cancel a request whose headers are not flushed yet"
+      , `Quick
+      , test_cancel_request_headers_not_flushed )
+    ; ( "cancel a request from its trailers handler"
+      , `Quick
+      , test_cancel_request_in_trailers_handler )
+    ; ( "cancel a request from its response handler"
+      , `Quick
+      , test_cancel_request_in_response_handler ~end_stream:false )
+    ; ( "cancel a request from its response handler, response ended"
+      , `Quick
+      , test_cancel_request_in_response_handler ~end_stream:true )
+    ; ( "cancel a request while reading its response body"
+      , `Quick
+      , test_cancel_request_in_read_callback )
     ]
 end
 

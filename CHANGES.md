@@ -4,6 +4,12 @@ Unreleased
 - h2 (client): close a stream whose response ends while its request body is
   still being sent, once the request body ends. Such a stream used to stay
   open until the connection closed.
+- h2 (client): add `Client_connection.cancel_request`, which resets one
+  stream with RST_STREAM (CANCEL by default). Frames that arrive for a stream
+  that the client reset are discarded: header blocks are still decoded, to
+  keep the HPACK decoder in sync, and the bytes of DATA frames are given back
+  to the connection's flow-control window, also after the stream is no longer
+  tracked.
 
 0.13.0 2024-09-04
 --------------

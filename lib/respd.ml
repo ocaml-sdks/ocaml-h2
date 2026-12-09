@@ -142,6 +142,22 @@ let report_error (t : t) error error_code =
     (* Not allowed to send RST_STREAM frames in these states *)
     ignore (_report_error t error error_code)
 
+(* Closes the bodies of an active stream: drops what the request body holds
+ * (pending flushes get [`Closed]) and the unread part of the response body,
+ * whose scheduled read gets [on_eof]. Returns the number of response body
+ * bytes dropped, which the connection's flow-control window has to get back. *)
+let close_and_drain_bodies (t : t) =
+  match t.state with
+  | Active (active_state, { request_body; _ }) ->
+    Body.Writer.close_and_drain request_body;
+    (match active_state with
+    | Open (ActiveMessage { response_body; _ })
+    | HalfClosed (ActiveMessage { response_body; _ }) ->
+      Body.Reader.close_and_drain response_body
+    | Open (WaitingForPeer | PartialHeaders _ | FullHeaders) | HalfClosed _ ->
+      0)
+  | Idle | Reserved _ | Closed _ -> 0
+
 let requires_output (t : t) =
   match t.state with
   | Idle -> true

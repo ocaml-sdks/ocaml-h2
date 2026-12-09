@@ -873,6 +873,34 @@ module Client_connection : sig
       {{:https://tools.ietf.org/html/rfc7540#section-5.4} RFC7540§5.4} for more
       details. *)
 
+  val cancel_request :
+     t
+    -> ?error_code:Error_code.t
+    -> Body.Writer.t
+    -> unit
+  (** [cancel_request connection ?error_code request_body] cancels the request
+      whose request body is [request_body], as returned by {!request}: it sends
+      an HTTP/2 RST_STREAM frame with [error_code] (by default
+      {!Error_code.Cancel}) for its stream, and closes the stream. The other
+      streams of [connection] are not affected.
+
+      The request body is closed, and what it still holds is dropped: pending
+      {!Body.Writer.flush} callbacks are called with [`Closed]. If the response
+      has arrived, the part of its body not read yet is dropped, and a read
+      scheduled on it gets its [on_eof] callback. Neither the stream's
+      [error_handler] nor its [trailers_handler] is called. Frames that the
+      server sent for the stream before it got the RST_STREAM frame are
+      discarded.
+
+      [cancel_request] may be called from the request's handlers: its
+      [response_handler], a read callback of its response body, or its
+      [trailers_handler].
+
+      [cancel_request] does nothing if the stream is closed already: once both
+      the request and the response have ended, after a stream-level error, or
+      after an earlier call. See
+      {{:https://tools.ietf.org/html/rfc7540#section-6.4} RFC7540§6.4}. *)
+
   val ping :
      t
     -> ?payload:Bigstringaf.t
