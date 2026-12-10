@@ -1,6 +1,14 @@
 Unreleased
 --------------
 
+- h2 (client): handle the frames that the server sent for a stream before it
+  got the client's RST_STREAM frame. Header blocks (HEADERS, PUSH_PROMISE,
+  CONTINUATION) are decoded, to keep the HPACK decoder in sync, then
+  dropped, instead of causing a connection error or being dropped undecoded;
+  the bytes of DATA frames are given back to the connection's flow-control
+  window, also once the stream is no longer tracked; a PUSH_PROMISE frame on
+  such a stream gets its promised stream reset. No stream-level WINDOW_UPDATE
+  is sent for a reset stream when its response body is read
 - h2 (client): when the response ends while the request body is still open,
   keep the stream "half-closed (remote)" and close it once the request body
   ends. A response ending with HEADERS or DATA left the stream open until the
