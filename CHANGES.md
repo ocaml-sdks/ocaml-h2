@@ -1,6 +1,10 @@
 Unreleased
 --------------
 
+- h2 (server): accept a DATA frame that uses up exactly the space left in the
+  connection's flow-control window. The frame was deducted from the window
+  before the check, so a frame larger than half the space left was refused
+  with a stream error (FLOW_CONTROL_ERROR)
 - h2: add `Config.initial_connection_window_size`, the size of the
   connection's flow-control window for receiving, which was always
   `initial_window_size`. A larger connection window lets other streams go on

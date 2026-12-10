@@ -613,14 +613,29 @@ let process_data_frame t { Frame.frame_header; _ } bstr =
      *   type PROTOCOL_ERROR. *)
     report_connection_error t Error_code.ProtocolError
   else
+    let payload_len32 = Int32.of_int payload_length in
+    let node = Scheduler.get_node t.streams stream_id in
+    (* First, calculate whether we're allowed to receive this frame based on
+     * the _current_ inflow, as the client does: a frame that uses up exactly
+     * the space available in the windows is allowed.
+     *
+     * From RFC7540§6.9.1:
+     *   A sender MUST NOT send a flow-controlled frame with a length that
+     *   exceeds the space available in either of the flow-control windows
+     *   advertised by the receiver. *)
+    let allowed_to_receive =
+      match node with
+      | Some (Stream _ as stream) ->
+        Scheduler.allowed_to_receive t.streams stream payload_len32
+      | None -> false
+    in
     (* From RFC7540§6.9:
      *   A receiver that receives a flow-controlled frame MUST always account
      *   for its contribution against the connection flow-control window,
      *   unless the receiver treats this as a connection error (Section 5.4.1).
      *   This is necessary even if the frame is in error. *)
-    let payload_len32 = Int32.of_int payload_length in
     Scheduler.deduct_inflow t.streams payload_len32;
-    match Scheduler.get_node t.streams stream_id with
+    match node with
     | Some (Stream { descriptor; _ } as stream) ->
       (match descriptor.state with
       | Active (Open (ActiveMessage request_info), active_stream) ->
@@ -631,7 +646,7 @@ let process_data_frame t { Frame.frame_header; _ } bstr =
               request_info.request_body_bytes
               (of_int (Bigstringaf.length bstr)));
         let request = request_info.request in
-        if not Scheduler.(allowed_to_receive t.streams stream payload_len32)
+        if not allowed_to_receive
         then (
           (* From RFC7540§6.9:
            *  A receiver MAY respond with a stream error (Section 5.4.2) or
