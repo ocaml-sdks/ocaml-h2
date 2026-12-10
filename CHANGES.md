@@ -1,6 +1,12 @@
 Unreleased
 --------------
 
+- h2 (client): add `Client_connection.cancel_request`, which resets the stream
+  of one request with RST_STREAM (CANCEL by default), given its request body.
+  The request body is closed (pending flushes get `` `Closed ``), and the
+  unread part of the response body is dropped and given back to the
+  connection's flow-control window
+  ([#279](https://github.com/anmonteiro/ocaml-h2/issues/279))
 - h2 (client): handle the frames that the server sent for a stream before it
   got the client's RST_STREAM frame. Header blocks (HEADERS, PUSH_PROMISE,
   CONTINUATION) are decoded, to keep the HPACK decoder in sync, then
