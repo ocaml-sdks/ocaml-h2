@@ -420,7 +420,7 @@ let handle_headers_block
         Body.Reader.close response_body;
         (* The trailers end the response: the HEADERS frame that carries them
          * has the END_STREAM flag set (see {!process_trailer_headers}). *)
-        Stream.finish_stream respd Finished)
+        Respd.close_stream respd)
       else
         (* From RFC7540§8.1.2.1:
          *   Pseudo-header fields MUST NOT appear in trailers. Endpoints MUST
@@ -541,6 +541,15 @@ let process_headers_frame t { Frame.frame_header; _ } headers_block =
           | HalfClosed (FullHeaders | PartialHeaders _) )
         , _ ) ->
       assert false
+    | Active (Open (ActiveMessage { end_stream_received = true; _ }), _) ->
+      (* From RFC7540§5.1:
+       *   Similarly, an endpoint that receives any frames after receiving a
+       *   frame with the END_STREAM flag set MUST treat that as a connection
+       *   error (Section 5.4.1) of type STREAM_CLOSED [...].
+       *
+       * The stream is "half-closed (remote)": the response has ended, the
+       * request has not. *)
+      report_connection_error t Error_code.StreamClosed
     (* if we're getting a HEADERS frame at this point, they must be
      * trailers, and the END_STREAM flag needs to be set. *)
     | Active
@@ -578,6 +587,18 @@ let process_data_frame t { Frame.frame_header; _ } bstr =
   match Scheduler.get_node t.streams stream_id with
   | Some (Stream { descriptor; _ } as stream) ->
     (match descriptor.state with
+    | Active (Open (ActiveMessage { end_stream_received = true; _ }), _) ->
+      (* From RFC7540§5.1:
+       *   half-closed (remote): [...] If an endpoint receives additional
+       *   frames, other than WINDOW_UPDATE, PRIORITY, or RST_STREAM, for a
+       *   stream that is in this state, it MUST respond with a stream error
+       *   (Section 5.4.2) of type STREAM_CLOSED.
+       *
+       * The frame's bytes go back to the connection's flow-control window
+       * (see below). *)
+      Scheduler.deduct_inflow t.streams payload_len32;
+      send_window_update t t.streams payload_len32;
+      report_stream_error t stream_id Error_code.StreamClosed
     | Active
         ( ( Open (ActiveMessage response_info)
           | HalfClosed (ActiveMessage response_info) )
@@ -645,7 +666,7 @@ let process_data_frame t { Frame.frame_header; _ } bstr =
             Faraday.schedule_bigstring faraday bstr;
             if end_stream then Body.Reader.close response_body);
           Respd.flush_response_body descriptor;
-          if end_stream && not (Respd.requires_output descriptor)
+          if end_stream
           then
             (* From RFC7540§6.1:
              *   When set, bit 0 indicates that this frame is the last that
@@ -654,8 +675,9 @@ let process_data_frame t { Frame.frame_header; _ } bstr =
              *   "half-closed" states or the "closed" state (Section 5.1).
              *
              * Transition to the "closed" state if this is the last DATA frame
-             * that the server will send and we're done sending. *)
-            Stream.finish_stream descriptor Finished)
+             * that the server will send and we're done sending, otherwise
+             * once we are. *)
+            Respd.close_stream descriptor)
     | Idle ->
       (* From RFC7540§5.1:
        *   idle: [...] Receiving any frame other than HEADERS or PRIORITY on

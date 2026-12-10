@@ -903,6 +903,112 @@ module Client_connection_tests = struct
       true
       (match Scheduler.find t.streams 1l with Some _ -> false | None -> true)
 
+  let read_trailers t hpack_encoder ?(stream_id = 1l) trailers =
+    let writer = Writer.create 4096 in
+    Writer.write_response_trailers
+      writer
+      hpack_encoder
+      (Writer.make_frame_info
+         ~flags:Flags.(default_flags |> set_end_stream |> set_end_header)
+         stream_id)
+      trailers;
+    let wire = Faraday.serialize_to_bigstring (Writer.faraday writer) in
+    let len = Bigstringaf.length wire in
+    Alcotest.(check int) "Read the trailers" len (read t wire ~off:0 ~len)
+
+  (* The response ends while the request body is still open: the stream is
+   * closed once the request body ends too. *)
+  let test_response_ends_before_request ~response_end () =
+    let t = create_and_handle_preface () in
+    let request = Request.create ~scheme:"http" `POST "/" in
+    let trailers = ref None in
+    let request_body =
+      Client_connection.request
+        t
+        request
+        ~flush_headers_immediately:true
+        ~trailers_handler:(fun headers -> trailers := Some headers)
+        ~error_handler:default_error_handler
+        ~response_handler:(fun _ _ -> ())
+    in
+    flush_request t;
+    let stream = opt_exn (Scheduler.find t.streams 1l) in
+    let hpack_encoder = Hpack.Encoder.create 4096 in
+    (match response_end with
+    | `Headers -> read_response t hpack_encoder (Response.create `OK)
+    | `Data ->
+      read_response
+        t
+        hpack_encoder
+        ~flags:Flags.(default_flags |> set_end_header)
+        (Response.create `OK);
+      read_response_body t "response"
+    | `Trailers ->
+      read_response
+        t
+        hpack_encoder
+        ~flags:Flags.(default_flags |> set_end_header)
+        (Response.create `OK);
+      read_response_body t ~flags:Flags.default_flags "response";
+      read_trailers t hpack_encoder (Headers.of_list [ "grpc-status", "0" ]);
+      Alcotest.(check bool)
+        "The trailers handler is called"
+        true
+        (!trailers <> None));
+    ready_to_read t;
+    Alcotest.(check bool)
+      "The stream is still open: the request body has not ended"
+      true
+      (match stream.Stream.state with Active _ -> true | _ -> false);
+    Body.Writer.write_string request_body "request";
+    Body.Writer.close request_body;
+    let frames = written_frames t in
+    let frames =
+      if List.length frames = 1 then frames @ written_frames t else frames
+    in
+    Alcotest.(check (list string))
+      "The request body, then END_STREAM"
+      [ data_frame "request"; data_frame ~end_stream:true "" ]
+      frames;
+    Alcotest.(check bool)
+      "The stream is closed"
+      true
+      (match stream.Stream.state with
+      | Closed { reason = Finished; _ } -> true
+      | _ -> false);
+    writer_yielded t
+
+  (* A DATA frame after the response ended, while the request body is still
+   * open: a stream error. *)
+  let test_data_after_response_end () =
+    let t = create_and_handle_preface () in
+    let request = Request.create ~scheme:"http" `POST "/" in
+    let errors = ref [] in
+    let _request_body =
+      Client_connection.request
+        t
+        request
+        ~flush_headers_immediately:true
+        ~error_handler:(fun e -> errors := e :: !errors)
+        ~response_handler:(fun _ _ -> ())
+    in
+    flush_request t;
+    let hpack_encoder = Hpack.Encoder.create 4096 in
+    read_response t hpack_encoder (Response.create `OK);
+    read_response_body t "late";
+    ready_to_read t;
+    Alcotest.(check bool)
+      "The error handler is called with STREAM_CLOSED"
+      true
+      (match !errors with
+      | [ `Protocol_error (Error_code.StreamClosed, _) ] -> true
+      | _ -> false);
+    check_frames
+      "The bytes go back to the connection's window, then RST_STREAM"
+      [ window_update_frame 4; rst_stream_frame Error_code.StreamClosed ]
+      t;
+    writer_yielded t
+
   let test_ping () =
     let t = create_and_handle_preface () in
     let ping_handler1_called = ref false in
@@ -1743,6 +1849,16 @@ module Client_connection_tests = struct
     ; ( "closed stream cleanup does not depend on write polling"
       , `Quick
       , test_closed_stream_cleanup_without_write_poll )
+    ; ( "response ends with HEADERS before the request"
+      , `Quick
+      , test_response_ends_before_request ~response_end:`Headers )
+    ; ( "response ends with DATA before the request"
+      , `Quick
+      , test_response_ends_before_request ~response_end:`Data )
+    ; ( "response ends with trailers before the request"
+      , `Quick
+      , test_response_ends_before_request ~response_end:`Trailers )
+    ; "DATA after the response ended", `Quick, test_data_after_response_end
     ; ( "continuation frame on another stream"
       , `Quick
       , test_continuation_frame_other_stream )
