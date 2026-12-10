@@ -1343,6 +1343,195 @@ module Server_connection_tests = struct
       report_write_result t (`Ok (IOVec.lengthv iovecs))
     | _ -> assert false
 
+  (* Helpers for tests with several streams and flow control. *)
+  let request_on_stream ?(end_stream = false) stream_id request =
+    let hpack_encoder = Hpack.Encoder.create 4096 in
+    let writer = Serialize.Writer.create 0x400 in
+    let flags =
+      if end_stream
+      then Flags.(set_end_stream default_flags)
+      else Flags.default_flags
+    in
+    Serialize.Writer.write_request_headers
+      writer
+      hpack_encoder
+      ~priority:Priority.default_priority
+      (Writer.make_frame_info ~flags stream_id)
+      request;
+    Faraday.serialize_to_string (Serialize.Writer.faraday writer)
+
+  let data_frame ?(end_stream = false) stream_id len =
+    { Frame.frame_header =
+        { payload_length = 0
+        ; stream_id
+        ; flags =
+            (if end_stream
+             then Flags.(set_end_stream default_flags)
+             else Flags.default_flags)
+        ; frame_type = Data
+        }
+    ; frame_payload =
+        Frame.Data (Bigstringaf.of_string ~off:0 ~len (String.make len 'a'))
+    }
+
+  let frame_summary frames =
+    List.map
+      (fun { Frame.frame_header = { frame_type; stream_id; flags; _ }
+           ; frame_payload
+           } ->
+         let end_stream =
+           if Flags.test_end_stream flags then " END_STREAM" else ""
+         in
+         match frame_payload with
+         | Frame.RSTStream e ->
+           Printf.sprintf
+             "RST_STREAM %ld %ld"
+             stream_id
+             (Error_code.serialize e)
+         | Frame.WindowUpdate n ->
+           Printf.sprintf "WINDOW_UPDATE %ld %ld" stream_id n
+         | Frame.Headers _ ->
+           Printf.sprintf "HEADERS %ld%s" stream_id end_stream
+         | Frame.Data bs ->
+           Printf.sprintf
+             "DATA %ld %d%s"
+             stream_id
+             (Bigstringaf.length bs)
+             end_stream
+         | _ ->
+           Printf.sprintf
+             "%d %ld"
+             (Frame.FrameType.serialize frame_type)
+             stream_id)
+      frames
+
+  (* The frames written, as [frame_summary] describes them; [] if the writer
+   * yields. *)
+  let written_frames t =
+    match next_write_operation t with
+    | `Write iovecs ->
+      let frames = parse_frames (Write_operation.iovecs_to_string iovecs) in
+      report_write_result t (`Ok (IOVec.lengthv iovecs));
+      frame_summary frames
+    | `Yield | `Close _ -> []
+
+  (* The sum of the WINDOW_UPDATE increments for [stream_id] in [frames]. *)
+  let credited frames stream_id =
+    List.fold_left
+      (fun acc s ->
+         match String.split_on_char ' ' s with
+         | [ "WINDOW_UPDATE"; id; n ] when id = Int32.to_string stream_id ->
+           acc + int_of_string n
+         | _ -> acc)
+      0
+      frames
+
+  (* Reads [body] until nothing more is available: the bytes read, and
+   * whether the end was reached. *)
+  let read_whole_body body =
+    let received = ref 0 in
+    let eof = ref false in
+    let rec loop () =
+      Body.Reader.schedule_read
+        body
+        ~on_eof:(fun () -> eof := true)
+        ~on_read:(fun _ ~off:_ ~len ->
+          received := !received + len;
+          loop ())
+    in
+    loop ();
+    !received, !eof
+
+  (* A request handler that keeps the request bodies, newest first, and does
+   * not read them. *)
+  let unread_bodies () =
+    let bodies = ref [] in
+    let request_handler reqd = bodies := Reqd.request_body reqd :: !bodies in
+    bodies, request_handler
+
+  let stream_is_closed (reqd : Reqd.t) =
+    match reqd.state with Closed _ -> true | _ -> false
+
+  let test_empty_responses_max_concurrent_streams () =
+    (* From RFC7540§5.1.2:
+     *   Streams that are in the "open" state or in either of the "half-closed"
+     *   states count toward the maximum number of streams that an endpoint is
+     *   permitted to open.
+     *
+     * A response without a body ends with its HEADERS frame, which closes a
+     * stream whose request has ended. *)
+    let reqds = ref [] in
+    let request_handler reqd =
+      reqds := reqd :: !reqds;
+      Reqd.respond_with_string reqd (Response.create `OK) ""
+    in
+    let config = { Config.default with max_concurrent_streams = 2l } in
+    let t = create_and_handle_preface ~config ~error_handler request_handler in
+    let request = Request.create ~scheme:"http" `GET "/" in
+    List.iter
+      (fun stream_id ->
+         read_string t (request_on_stream ~end_stream:true stream_id request);
+         Alcotest.(check (list string))
+           (Printf.sprintf "Response on stream %ld" stream_id)
+           [ Printf.sprintf "HEADERS %ld END_STREAM" stream_id ]
+           (written_frames t))
+      [ 1l; 3l; 5l; 7l ];
+    Alcotest.(check (list bool))
+      "Streams closed"
+      [ true; true; true; true ]
+      (List.map stream_is_closed !reqds);
+    writer_yields t
+
+  let test_empty_response_request_body_pending () =
+    (* The response ends before the request: the stream is closed once the
+     * request ends, and the handler still gets the request body. *)
+    let reqds = ref [] in
+    let request_handler reqd =
+      reqds := reqd :: !reqds;
+      Reqd.respond_with_string reqd (Response.create `OK) ""
+    in
+    let t = create_and_handle_preface ~error_handler request_handler in
+    let request = Request.create ~scheme:"http" `POST "/" in
+    read_string t (request_on_stream 1l request);
+    Alcotest.(check (list string))
+      "Response written"
+      [ "HEADERS 1 END_STREAM" ]
+      (written_frames t);
+    let reqd = List.hd !reqds in
+    Alcotest.(check bool) "Stream open" false (stream_is_closed reqd);
+    let body = Reqd.request_body reqd in
+    read_frames t [ data_frame ~end_stream:true 1l 10 ];
+    let received, eof = read_whole_body body in
+    Alcotest.(check (pair int bool)) "Request body" (10, true) (received, eof);
+    Alcotest.(check bool) "Stream closed" true (stream_is_closed reqd)
+
+  let test_empty_pushed_response () =
+    let reqds = ref [] in
+    let request_handler reqd =
+      let pushed_reqd =
+        match
+          Reqd.push reqd (Request.create `GET ~scheme:"http" "/main.css")
+        with
+        | Ok reqd -> reqd
+        | Error _ -> Alcotest.fail "Expected `push` to succeed"
+      in
+      reqds := [ reqd; pushed_reqd ];
+      Reqd.respond_with_string reqd (Response.create `OK) "";
+      Reqd.respond_with_string pushed_reqd (Response.create `OK) ""
+    in
+    let t = create_and_handle_preface ~error_handler request_handler in
+    let request = Request.create ~scheme:"http" `GET "/" in
+    read_string t (request_on_stream ~end_stream:true 1l request);
+    Alcotest.(check (list string))
+      "Responses written"
+      [ "5 1"; "HEADERS 1 END_STREAM"; "HEADERS 2 END_STREAM" ]
+      (written_frames t);
+    Alcotest.(check (list bool))
+      "Streams closed"
+      [ true; true ]
+      (List.map stream_is_closed !reqds);
+    writer_yields t
+
   (* TODO: test graceful shutdown, allowing lower numbered streams to
      complete. *)
   let suite =
@@ -1406,6 +1595,13 @@ module Server_connection_tests = struct
     ; ( "reset stream before all DATA frames were sent (streaming response)"
       , `Quick
       , test_reset_stream_streaming_response )
+    ; ( "responses without a body, and max concurrent streams"
+      , `Quick
+      , test_empty_responses_max_concurrent_streams )
+    ; ( "response without a body, request body pending"
+      , `Quick
+      , test_empty_response_request_body_pending )
+    ; "pushed response without a body", `Quick, test_empty_pushed_response
     ]
 end
 

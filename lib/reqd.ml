@@ -204,11 +204,24 @@ let schedule_trailers (t : t) new_trailers =
       failwith
         "h2.Reqd.schedule_trailers: can only send trailers in Streaming mode")
 
+(* A response without a body ends with its HEADERS frame (END_STREAM set),
+ * and the scheduler then has nothing to flush for it. If the request has
+ * ended, nothing else closes the stream: close it once the frame is written,
+ * as [close_stream] does after the last DATA frame. If the request has not
+ * ended, the stream is closed when it ends (see
+ * [Server_connection.process_data_frame]). *)
+let close_stream_if_complete (t : t) s =
+  match t.state, s.response_state with
+  | Active (HalfClosed _, _), Complete _ ->
+    Writer.flush t.writer (fun _reason -> Stream.finish_stream t Finished)
+  | _ -> ()
+
 let unsafe_respond_with_data (t : t) response data =
   match t.state with
   | Idle | Active (Open (WaitingForPeer | PartialHeaders _), _) -> assert false
   | Active ((Open (FullHeaders | ActiveMessage _) | HalfClosed _), stream) ->
-    send_fixed_response t stream response data
+    send_fixed_response t stream response data;
+    close_stream_if_complete t stream
   | Reserved (request_info, stream) ->
     send_fixed_response t stream response data;
     (* From RFC7540§8.1:
@@ -217,7 +230,8 @@ let unsafe_respond_with_data (t : t) response data =
      *   stream to open in a "half-closed (remote)" state. *)
     Writer.flush t.writer (fun _reason ->
       (* TODO(anmonteiro): different if closed? *)
-      t.state <- Active (HalfClosed request_info, stream))
+      t.state <- Active (HalfClosed request_info, stream);
+      close_stream_if_complete t stream)
   | Closed _ -> assert false
 
 let respond_with_string (t : t) response str =
