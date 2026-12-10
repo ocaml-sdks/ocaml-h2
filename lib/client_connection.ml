@@ -172,7 +172,7 @@ let shutdown t =
    *   2^31-1 and a NO_ERROR code. *)
   report_connection_error t Error_code.NoError
 
-let is_going_away t = t.go_away_last_stream_id <> None
+let is_going_away t = t.did_send_go_away || t.go_away_last_stream_id <> None
 
 (* After a GOAWAY frame from the server, the connection is shut down once the
  * streams that the server lets complete have completed. This is checked when
@@ -1550,6 +1550,9 @@ let request
     (* From RFC7540§6.8:
      *   Receivers of a GOAWAY frame MUST NOT open additional streams on the
      *   connection [...].
+     *
+     * This is also the case once we sent a GOAWAY frame, after {!shutdown}
+     * or a connection error: the connection is closing.
      *
      * The request fails as if the server had refused its stream. *)
     error_handler

@@ -1559,6 +1559,22 @@ module Client_connection_tests = struct
     writer_closed t;
     reader_closed t
 
+  (* After [shutdown], a new request is refused. *)
+  let test_request_after_shutdown () =
+    let t = create_and_handle_preface () in
+    shutdown t;
+    Alcotest.(check bool) "Going away" true (is_going_away t);
+    let errors = ref [] in
+    let body, _ = post t errors in
+    Alcotest.(check (list error_testable))
+      "The request is refused"
+      [ `Protocol_error (Error_code.RefusedStream, "connection going away") ]
+      !errors;
+    Alcotest.(check bool) "Its body is closed" true (Body.Writer.is_closed body);
+    check_frames "GOAWAY only" [ goaway_frame_written 0l Error_code.NoError ] t;
+    writer_closed t;
+    reader_closed t
+
   (* After GOAWAY, the response of the last stream ends before its request
    * body: the connection shuts down once the request body ends too. *)
   let test_goaway_response_ends_first () =
@@ -2225,6 +2241,7 @@ module Client_connection_tests = struct
     ; "GOAWAY on an idle connection", `Quick, test_goaway_idle_connection
     ; "GOAWAY with an error code", `Quick, test_goaway_error
     ; "GOAWAY twice", `Quick, test_goaway_twice
+    ; "request after shutdown", `Quick, test_request_after_shutdown
     ; ( "GOAWAY with a DATA frame being written"
       , `Quick
       , test_goaway_with_data_in_flight )

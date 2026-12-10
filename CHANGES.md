@@ -7,8 +7,8 @@ Unreleased
   other streams go on, and the connection is shut down once they have
   completed, instead of at once. A GOAWAY frame with another error code fails
   all the streams with it. `request` fails, with `RefusedStream`, once a
-  GOAWAY frame has been received; `Client_connection.is_going_away` tells
-  whether that is the case
+  GOAWAY frame has been received or sent (after `shutdown` or a connection
+  error); `Client_connection.is_going_away` tells whether that is the case
   ([#240](https://github.com/anmonteiro/ocaml-h2/issues/240))
 - h2 (client): when the response ends while the request body is still open,
   keep the stream "half-closed (remote)" and close it once the request body

@@ -905,8 +905,9 @@ module Client_connection : sig
 
   val is_going_away : t -> bool
   (** [is_going_away connection] is [true] once [connection] accepts no new
-      requests, after the server sent a GOAWAY frame. Streams already open may
-      still complete. *)
+      requests: after the server sent a GOAWAY frame, after {!shutdown}, or
+      after a connection-level error. Streams already open may still
+      complete. *)
 
   val ping :
      t
