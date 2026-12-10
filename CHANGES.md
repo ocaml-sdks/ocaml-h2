@@ -1,6 +1,11 @@
 Unreleased
 --------------
 
+- h2 (server): close the stream of a response without a body
+  (`respond_with_string`/`respond_with_bigstring` with an empty body) sent
+  after the request has ended, as for other responses. The stream stayed
+  open, and kept counting toward `max_concurrent_streams`: once that many
+  such responses were sent, new requests were refused
 - h2 (server): accept a DATA frame that uses up exactly the space left in the
   connection's flow-control window. The frame was deducted from the window
   before the check, so a frame larger than half the space left was refused

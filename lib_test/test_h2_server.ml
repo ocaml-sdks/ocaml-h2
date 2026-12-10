@@ -1687,6 +1687,89 @@ module Server_connection_tests = struct
       [ "WINDOW_UPDATE 0 1"; "RST_STREAM 1 3" ]
       (written_frames t)
 
+  let stream_is_closed (reqd : Reqd.t) =
+    match reqd.state with Closed _ -> true | _ -> false
+
+  let test_empty_responses_max_concurrent_streams () =
+    (* From RFC7540§5.1.2:
+     *   Streams that are in the "open" state or in either of the "half-closed"
+     *   states count toward the maximum number of streams that an endpoint is
+     *   permitted to open.
+     *
+     * A response without a body ends with its HEADERS frame, which closes a
+     * stream whose request has ended. *)
+    let reqds = ref [] in
+    let request_handler reqd =
+      reqds := reqd :: !reqds;
+      Reqd.respond_with_string reqd (Response.create `OK) ""
+    in
+    let config = { Config.default with max_concurrent_streams = 2l } in
+    let t = create_and_handle_preface ~config ~error_handler request_handler in
+    let request = Request.create ~scheme:"http" `GET "/" in
+    List.iter
+      (fun stream_id ->
+         read_string t (request_on_stream ~end_stream:true stream_id request);
+         Alcotest.(check (list string))
+           (Printf.sprintf "Response on stream %ld" stream_id)
+           [ Printf.sprintf "HEADERS %ld END_STREAM" stream_id ]
+           (written_frames t))
+      [ 1l; 3l; 5l; 7l ];
+    Alcotest.(check (list bool))
+      "Streams closed"
+      [ true; true; true; true ]
+      (List.map stream_is_closed !reqds);
+    writer_yields t
+
+  let test_empty_response_request_body_pending () =
+    (* The response ends before the request: the stream is closed once the
+     * request ends, and the handler still gets the request body. *)
+    let reqds = ref [] in
+    let request_handler reqd =
+      reqds := reqd :: !reqds;
+      Reqd.respond_with_string reqd (Response.create `OK) ""
+    in
+    let t = create_and_handle_preface ~error_handler request_handler in
+    let request = Request.create ~scheme:"http" `POST "/" in
+    read_string t (request_on_stream 1l request);
+    Alcotest.(check (list string))
+      "Response written"
+      [ "HEADERS 1 END_STREAM" ]
+      (written_frames t);
+    let reqd = List.hd !reqds in
+    Alcotest.(check bool) "Stream open" false (stream_is_closed reqd);
+    let body = Reqd.request_body reqd in
+    read_frames t [ data_frame ~end_stream:true 1l 10 ];
+    let received, eof = read_whole_body body in
+    Alcotest.(check (pair int bool)) "Request body" (10, true) (received, eof);
+    Alcotest.(check bool) "Stream closed" true (stream_is_closed reqd)
+
+  let test_empty_pushed_response () =
+    let reqds = ref [] in
+    let request_handler reqd =
+      let pushed_reqd =
+        match
+          Reqd.push reqd (Request.create `GET ~scheme:"http" "/main.css")
+        with
+        | Ok reqd -> reqd
+        | Error _ -> Alcotest.fail "Expected `push` to succeed"
+      in
+      reqds := [ reqd; pushed_reqd ];
+      Reqd.respond_with_string reqd (Response.create `OK) "";
+      Reqd.respond_with_string pushed_reqd (Response.create `OK) ""
+    in
+    let t = create_and_handle_preface ~error_handler request_handler in
+    let request = Request.create ~scheme:"http" `GET "/" in
+    read_string t (request_on_stream ~end_stream:true 1l request);
+    Alcotest.(check (list string))
+      "Responses written"
+      [ "5 1"; "HEADERS 1 END_STREAM"; "HEADERS 2 END_STREAM" ]
+      (written_frames t);
+    Alcotest.(check (list bool))
+      "Streams closed"
+      [ true; true ]
+      (List.map stream_is_closed !reqds);
+    writer_yields t
+
   (* TODO: test graceful shutdown, allowing lower numbered streams to
      complete. *)
   let suite =
@@ -1765,6 +1848,13 @@ module Server_connection_tests = struct
     ; ( "DATA frames that fill a stream window"
       , `Quick
       , test_data_frames_fill_stream_window )
+    ; ( "responses without a body, and max concurrent streams"
+      , `Quick
+      , test_empty_responses_max_concurrent_streams )
+    ; ( "response without a body, request body pending"
+      , `Quick
+      , test_empty_response_request_body_pending )
+    ; "pushed response without a body", `Quick, test_empty_pushed_response
     ]
 end
 
