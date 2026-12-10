@@ -100,6 +100,14 @@ module Reader = struct
     Faraday.close t.faraday;
     execute_read t
 
+  (* Closes the body, dropping the bytes not read yet; a scheduled read gets
+     [on_eof]. Returns the number of bytes dropped. *)
+  let close_and_drain t =
+    Faraday.close t.faraday;
+    let dropped = Faraday.drain t.faraday in
+    execute_read t;
+    dropped
+
   let has_pending_output t = Faraday.has_pending_output t.faraday
 end
 
@@ -156,7 +164,10 @@ module Writer = struct
   let close_and_drain t =
     Faraday.close t.faraday;
     (* Resolve all pending flushes *)
-    ignore (Faraday.drain t.faraday : int)
+    ignore (Faraday.drain t.faraday : int);
+    (* The bytes already handed to the connection's writer were dropped too: see
+       the [`Written] case of [transfer_to_writer]. *)
+    t.buffered_bytes <- 0
 
   let close t =
     Serialize.Writer.unyield t.writer;
@@ -184,7 +195,10 @@ module Writer = struct
         Writer.flush t.writer (function
           | `Closed -> close_and_drain t
           | `Written ->
-            Faraday.shift faraday writev_len;
-            t.buffered_bytes <- t.buffered_bytes - writev_len);
+            (* Unless [close_and_drain] has dropped them meanwhile. *)
+            if t.buffered_bytes > 0
+            then (
+              Faraday.shift faraday writev_len;
+              t.buffered_bytes <- t.buffered_bytes - writev_len));
         writev_len
 end
