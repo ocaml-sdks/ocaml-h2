@@ -3038,6 +3038,31 @@ module Client_connection_tests = struct
     check_reset_by_us t;
     writer_yielded t
 
+  (* After GOAWAY, cancelling the last stream lets the connection close; a
+   * refused request's body can be passed to [cancel_request]. *)
+  let test_cancel_request_after_goaway () =
+    let t = create_and_handle_preface () in
+    let errors1 = ref [] in
+    let body1, _ = post t errors1 in
+    let _ = written_frames t in
+    read_frames t [ goaway_frame Stream_identifier.max_stream_id NoError ];
+    let errors3 = ref [] in
+    let body3, _ = post t errors3 in
+    Alcotest.(check int) "A new request is refused" 1 (List.length !errors3);
+    cancel_request t body3;
+    ready_to_read t;
+    writer_yielded t;
+    cancel_request t body1;
+    check_frames
+      "RST_STREAM, then GOAWAY"
+      [ rst_stream_frame Error_code.Cancel
+      ; goaway_frame_written 0l Error_code.NoError
+      ]
+      t;
+    writer_closed t;
+    reader_closed t;
+    Alcotest.(check (list error_testable)) "No stream error" [] !errors1
+
   let suite =
     [ "initial reader state", `Quick, test_initial_reader_state
     ; "set up client connection", `Quick, test_set_up_connection
@@ -3189,6 +3214,7 @@ module Client_connection_tests = struct
     ; ( "cancel a request whose response has ended"
       , `Quick
       , test_cancel_request_after_response_end )
+    ; "cancel a request after GOAWAY", `Quick, test_cancel_request_after_goaway
     ]
 end
 
