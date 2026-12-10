@@ -1,6 +1,13 @@
 Unreleased
 --------------
 
+- h2 (client): when the response ends while the request body is still open,
+  keep the stream "half-closed (remote)" and close it once the request body
+  ends. A response ending with HEADERS or DATA left the stream open until the
+  connection closed; a response ending with trailers closed the stream at
+  once, and the rest of the request body was never sent. A DATA frame received
+  after the response ended is now a stream error (STREAM_CLOSED), a HEADERS
+  frame a connection error (STREAM_CLOSED)
 - h2 (client): accept response trailers split over HEADERS and CONTINUATION
   frames. The stream was closed after the HEADERS frame, and the CONTINUATION
   frame caused a connection error
