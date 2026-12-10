@@ -854,6 +854,51 @@ module Client_connection_tests = struct
       true
       !ping_handler2_called
 
+  (* A PING frame is not acknowledged before the connection shuts down: its
+   * callback gets an error. *)
+  let test_ping_on_shutdown () =
+    let t = create_and_handle_preface () in
+    let ping_result = ref None in
+    ping t (fun r -> ping_result := Some r);
+    flush_request t;
+    shutdown t;
+    let _, lenv = flush_pending_writes t in
+    Alcotest.(check bool) "Not called yet" true (!ping_result = None);
+    report_write_result t (`Ok lenv);
+    Alcotest.(check bool)
+      "The PING callback gets an error"
+      true
+      (!ping_result = Some (Error `EOF));
+    writer_closed t;
+    reader_closed t
+
+  (* Same, on a connection error. *)
+  let test_ping_on_connection_error () =
+    let t = create_and_handle_preface ~error_handler:ignore () in
+    let ping_result = ref None in
+    ping t (fun r -> ping_result := Some r);
+    flush_request t;
+    (* A DATA frame on an idle stream: a connection error. *)
+    read_frames
+      t
+      [ { Frame.frame_header =
+            { payload_length = 0
+            ; stream_id = 1l
+            ; flags = Flags.default_flags
+            ; frame_type = Data
+            }
+        ; frame_payload = Frame.Data (Bigstringaf.of_string ~off:0 ~len:2 "hi")
+        }
+      ];
+    let _, lenv = flush_pending_writes t in
+    report_write_result t (`Ok lenv);
+    Alcotest.(check bool)
+      "The PING callback gets an error"
+      true
+      (!ping_result = Some (Error `EOF));
+    writer_closed t;
+    reader_closed t
+
   let test_error_handler_rst_stream () =
     let t = create_and_handle_preface () in
     let request = Request.create ~scheme:"http" `GET "/" in
@@ -1701,6 +1746,8 @@ module Client_connection_tests = struct
     ; "push handler successful response", `Quick, test_push_handler_success
     ; "push handler cancels push", `Quick, test_push_handler_cancel
     ; "ping", `Quick, test_ping
+    ; "ping, then shutdown", `Quick, test_ping_on_shutdown
+    ; "ping, then a connection error", `Quick, test_ping_on_connection_error
     ; ( "stream level error handler called on RST_STREAM frames"
       , `Quick
       , test_error_handler_rst_stream )

@@ -1,6 +1,9 @@
 Unreleased
 --------------
 
+- h2 (client): call pending PING callbacks with `` Error `EOF `` when the
+  connection shuts down (`shutdown`, a connection error, or a GOAWAY frame
+  from the server), as on an unexpected EOF. They were never called
 - h2: don't end a request or response body early when it is closed with bytes
   that the peer's flow-control window doesn't let through yet: END_STREAM now
   waits for them
