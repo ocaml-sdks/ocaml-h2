@@ -827,7 +827,11 @@ module Client_connection : sig
       multiplexed over a single TCP connection and distinguishes
       connection-level errors from stream-level errors. See See
       {{:https://tools.ietf.org/html/rfc7540#section-5.4} RFC7540§5.4} for more
-      details.
+      details. A GOAWAY frame from the server with an error code other than
+      NO_ERROR is such an error: [error_handler] is called with
+      [`Protocol_error (code, debug_data)], before the open streams fail with
+      it (see {!request}), and the connection is closed. A GOAWAY frame with
+      NO_ERROR is not an error, and [error_handler] is not called for it.
 
       If present, [push_handler] will be called upon the receipt of PUSH_PROMISE
       frames with the request promised by the server. This function should
@@ -871,7 +875,39 @@ module Client_connection : sig
       HTTP/2 is multiplexed over a single TCP connection and distinguishes
       connection-level errors from stream-level errors. See
       {{:https://tools.ietf.org/html/rfc7540#section-5.4} RFC7540§5.4} for more
-      details. *)
+      details.
+
+      When the server sends a GOAWAY frame
+      ({{:https://tools.ietf.org/html/rfc7540#section-6.8} RFC7540§6.8}):
+
+      - if the stream's identifier is greater than the frame's last stream
+        identifier, the server did not process the request, and it is safe to
+        retry it on another connection: [error_handler] is called with
+        [`Protocol_error (Error_code.RefusedStream, _)], as when the server
+        refuses a stream with RST_STREAM;
+      - otherwise, if the frame's error code is NO_ERROR, the stream goes on
+        until it completes; if it is another code, [error_handler] is called
+        with [`Protocol_error (code, debug_data)].
+
+      A stream that fails this way sends no RST_STREAM frame; its request body
+      is closed (pending {!Body.Writer.flush} callbacks are called with
+      [`Closed]), the unread part of its response body is dropped, and a read
+      scheduled on its response body gets its [on_eof] callback, before
+      [error_handler] is called. Once no stream remains open, the connection
+      sends a GOAWAY frame in turn and closes ({!next_read_operation} and
+      {!next_write_operation} return their [`Close] operations).
+
+      Once the connection {!is_going_away}, no new stream can be opened:
+      [request] calls [error_handler] with
+      [`Protocol_error (Error_code.RefusedStream, _)] before it returns (that
+      is, from within the call to [request]), returns a closed request body,
+      and sends nothing. *)
+
+  val is_going_away : t -> bool
+  (** [is_going_away connection] is [true] once [connection] accepts no new
+      requests: after the server sent a GOAWAY frame, after {!shutdown}, or
+      after a connection-level error. Streams already open may still
+      complete. *)
 
   val ping :
      t

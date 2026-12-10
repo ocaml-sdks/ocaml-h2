@@ -1,6 +1,18 @@
 Unreleased
 --------------
 
+- h2 (client): set the last stream identifier of the GOAWAY frames that the
+  client sends to the last stream the server pushed (0 if none), instead of
+  the last stream the client opened
+- h2 (client): handle GOAWAY frames from the server gracefully. Streams above
+  the frame's last stream identifier fail with
+  `` `Protocol_error (RefusedStream, _) `` (safe to retry); with NO_ERROR, the
+  other streams go on, and the connection is shut down once they have
+  completed, instead of at once. A GOAWAY frame with another error code fails
+  all the streams with it. `request` fails, with `RefusedStream`, once a
+  GOAWAY frame has been received or sent (after `shutdown` or a connection
+  error); `Client_connection.is_going_away` tells whether that is the case
+  ([#240](https://github.com/anmonteiro/ocaml-h2/issues/240))
 - h2 (client): handle the frames that the server sent for a stream before it
   got the client's RST_STREAM frame. Header blocks (HEADERS, PUSH_PROMISE,
   CONTINUATION) are decoded, to keep the HPACK decoder in sync, then
