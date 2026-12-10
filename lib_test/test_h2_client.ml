@@ -3281,6 +3281,70 @@ module Client_connection_tests = struct
       ]
       (all_written_frames t)
 
+  let test_largest_connection_window_late_frames () =
+    (* With a connection window of 2^31 - 1, the largest (RFC7540§6.9.1),
+     * every octet given back to the connection must have been deducted from
+     * it first: DATA frames on a reset or cancelled stream, and the unread
+     * part of a cancelled response, bring the window back to its size and no
+     * further. *)
+    let config =
+      { Config.default with
+        initial_connection_window_size = Some Int32.max_int
+      }
+    in
+    let t = create_and_handle_preface ~config () in
+    let connection_window () =
+      let (Scheduler.Connection root) = t.streams in
+      root.inflow
+    in
+    let request () =
+      let body =
+        Client_connection.request
+          t
+          (Request.create ~scheme:"http" `GET "/")
+          ~flush_headers_immediately:true
+          ~error_handler:(fun _ -> ())
+          ~response_handler:(fun _ _ -> ())
+      in
+      Body.Writer.close body;
+      body
+    in
+    let _body1 = request () in
+    let body3 = request () in
+    ignore (all_written_frames t : string list);
+    let hpack_encoder = Hpack.Encoder.create 4096 in
+    read_response
+      t
+      hpack_encoder
+      ~stream_id:1l
+      ~flags:Flags.(default_flags |> set_end_header)
+      (Response.create `OK ~headers:(Headers.of_list [ "content-length", "3" ]));
+    read_response
+      t
+      hpack_encoder
+      ~stream_id:3l
+      ~flags:Flags.(default_flags |> set_end_header)
+      (Response.create `OK);
+    (* Stream 1: a body longer than its content-length, a stream error, then
+     * a late DATA frame. *)
+    read_frames t [ data_frame_of_length ~stream_id:1l 6 ];
+    read_frames t [ data_frame_of_length ~stream_id:1l 10 ];
+    (* Stream 3: 100 octets not read, the request cancelled, then a late DATA
+     * frame. *)
+    read_frames t [ data_frame_of_length ~stream_id:3l 100 ];
+    Alcotest.(check int32)
+      "Stream 3's unread octets are counted"
+      (Int32.sub Int32.max_int 100l)
+      (connection_window ());
+    Client_connection.cancel_request t body3;
+    read_frames t [ data_frame_of_length ~stream_id:3l 10 ];
+    let frames = all_written_frames t in
+    Alcotest.(check int) "Connection credited" 126 (credited frames 0l);
+    Alcotest.(check int32)
+      "The connection window is back to its size"
+      Int32.max_int
+      (connection_window ())
+
   let suite =
     [ "initial reader state", `Quick, test_initial_reader_state
     ; "set up client connection", `Quick, test_set_up_connection
@@ -3442,6 +3506,9 @@ module Client_connection_tests = struct
     ; ( "connection window equal to the streams'"
       , `Quick
       , test_connection_window_equal_to_streams )
+    ; ( "late frames with the largest connection window"
+      , `Quick
+      , test_largest_connection_window_late_frames )
     ]
 end
 
