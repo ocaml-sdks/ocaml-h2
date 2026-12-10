@@ -1,6 +1,9 @@
 Unreleased
 --------------
 
+- h2 (client): accept response trailers split over HEADERS and CONTINUATION
+  frames. The stream was closed after the HEADERS frame, and the CONTINUATION
+  frame caused a connection error
 - h2 (client): call pending PING callbacks with `` Error `EOF `` when the
   connection shuts down (`shutdown`, a connection error, or a GOAWAY frame
   from the server), as on an unexpected EOF. They were never called
