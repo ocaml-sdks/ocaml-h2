@@ -1,6 +1,11 @@
 Unreleased
 --------------
 
+- h2: add `Config.initial_connection_window_size`, the size of the
+  connection's flow-control window for receiving, which was always
+  `initial_window_size`. A larger connection window lets other streams go on
+  while one stream's body is not read. The default, `None`, keeps the
+  connection window equal to `initial_window_size`
 - h2 (client): add `Client_connection.cancel_request`, which resets the stream
   of one request with RST_STREAM (CANCEL by default), given its request body.
   The request body is closed (pending flushes get `` `Closed ``), and the
