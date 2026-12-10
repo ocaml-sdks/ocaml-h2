@@ -1343,6 +1343,169 @@ module Server_connection_tests = struct
       report_write_result t (`Ok (IOVec.lengthv iovecs))
     | _ -> assert false
 
+  (* Helpers for tests with several streams and flow control. *)
+  let request_on_stream ?(end_stream = false) stream_id request =
+    let hpack_encoder = Hpack.Encoder.create 4096 in
+    let writer = Serialize.Writer.create 0x400 in
+    let flags =
+      if end_stream
+      then Flags.(set_end_stream default_flags)
+      else Flags.default_flags
+    in
+    Serialize.Writer.write_request_headers
+      writer
+      hpack_encoder
+      ~priority:Priority.default_priority
+      (Writer.make_frame_info ~flags stream_id)
+      request;
+    Faraday.serialize_to_string (Serialize.Writer.faraday writer)
+
+  let data_frame ?(end_stream = false) stream_id len =
+    { Frame.frame_header =
+        { payload_length = 0
+        ; stream_id
+        ; flags =
+            (if end_stream
+             then Flags.(set_end_stream default_flags)
+             else Flags.default_flags)
+        ; frame_type = Data
+        }
+    ; frame_payload =
+        Frame.Data (Bigstringaf.of_string ~off:0 ~len (String.make len 'a'))
+    }
+
+  let frame_summary frames =
+    List.map
+      (fun { Frame.frame_header = { frame_type; stream_id; flags; _ }
+           ; frame_payload
+           } ->
+         let end_stream =
+           if Flags.test_end_stream flags then " END_STREAM" else ""
+         in
+         match frame_payload with
+         | Frame.RSTStream e ->
+           Printf.sprintf
+             "RST_STREAM %ld %ld"
+             stream_id
+             (Error_code.serialize e)
+         | Frame.WindowUpdate n ->
+           Printf.sprintf "WINDOW_UPDATE %ld %ld" stream_id n
+         | Frame.Headers _ ->
+           Printf.sprintf "HEADERS %ld%s" stream_id end_stream
+         | Frame.Data bs ->
+           Printf.sprintf
+             "DATA %ld %d%s"
+             stream_id
+             (Bigstringaf.length bs)
+             end_stream
+         | _ ->
+           Printf.sprintf
+             "%d %ld"
+             (Frame.FrameType.serialize frame_type)
+             stream_id)
+      frames
+
+  (* The frames written, as [frame_summary] describes them; [] if the writer
+   * yields. *)
+  let written_frames t =
+    match next_write_operation t with
+    | `Write iovecs ->
+      let frames = parse_frames (Write_operation.iovecs_to_string iovecs) in
+      report_write_result t (`Ok (IOVec.lengthv iovecs));
+      frame_summary frames
+    | `Yield | `Close _ -> []
+
+  (* The sum of the WINDOW_UPDATE increments for [stream_id] in [frames]. *)
+  let credited frames stream_id =
+    List.fold_left
+      (fun acc s ->
+         match String.split_on_char ' ' s with
+         | [ "WINDOW_UPDATE"; id; n ] when id = Int32.to_string stream_id ->
+           acc + int_of_string n
+         | _ -> acc)
+      0
+      frames
+
+  (* Reads [body] until nothing more is available: the bytes read, and
+   * whether the end was reached. *)
+  let read_whole_body body =
+    let received = ref 0 in
+    let eof = ref false in
+    let rec loop () =
+      Body.Reader.schedule_read
+        body
+        ~on_eof:(fun () -> eof := true)
+        ~on_read:(fun _ ~off:_ ~len ->
+          received := !received + len;
+          loop ())
+    in
+    loop ();
+    !received, !eof
+
+  (* A request handler that keeps the request bodies, newest first, and does
+   * not read them. *)
+  let unread_bodies () =
+    let bodies = ref [] in
+    let request_handler reqd = bodies := Reqd.request_body reqd :: !bodies in
+    bodies, request_handler
+
+  let test_data_frames_fill_connection_window () =
+    (* From RFC7540§6.9.1:
+     *   A sender MUST NOT send a flow-controlled frame with a length that
+     *   exceeds the space available in either of the flow-control windows
+     *   advertised by the receiver.
+     *
+     * Frames that use up exactly the space available are accepted. *)
+    let bodies, request_handler = unread_bodies () in
+    let config = { Config.default with initial_window_size = 65535l } in
+    let t = create_and_handle_preface ~config ~error_handler request_handler in
+    let request = Request.create ~scheme:"http" `POST "/" in
+    read_string t (request_on_stream 1l request);
+    read_frames t [ data_frame 1l 16384; data_frame 1l 16384 ];
+    read_string t (request_on_stream 3l request);
+    read_frames t [ data_frame 3l 16384; data_frame 3l 16383 ];
+    Alcotest.(check (list string))
+      "The connection window is full: no error"
+      []
+      (written_frames t);
+    (* One more byte exceeds the connection window (stream 3's own window has
+     * room): the stream is reset, and the byte credited back to the
+     * connection. *)
+    read_frames t [ data_frame 3l 1 ];
+    Alcotest.(check (list string))
+      "One byte over the connection window"
+      [ "WINDOW_UPDATE 0 1"; "RST_STREAM 3 3" ]
+      (written_frames t);
+    (* Stream 1 is unaffected. *)
+    read_frames t [ data_frame ~end_stream:true 1l 0 ];
+    let received, eof = read_whole_body (List.nth !bodies 1) in
+    Alcotest.(check int) "Stream 1's bytes" 32768 received;
+    Alcotest.(check bool) "Stream 1's body ends" true eof;
+    let frames = written_frames t in
+    Alcotest.(check int) "Connection credited" 32768 (credited frames 0l);
+    Alcotest.(check (list string))
+      "No RST_STREAM"
+      []
+      (List.filter (fun s -> String.sub s 0 3 = "RST") frames)
+
+  let test_data_frames_fill_stream_window () =
+    (* A stream window (16384 octets) smaller than the connection's. *)
+    let _bodies, request_handler = unread_bodies () in
+    let config = { Config.default with initial_window_size = 16384l } in
+    let t = create_and_handle_preface ~config ~error_handler request_handler in
+    let request = Request.create ~scheme:"http" `POST "/" in
+    read_string t (request_on_stream 1l request);
+    read_frames t [ data_frame 1l 16384 ];
+    Alcotest.(check (list string))
+      "The stream window is full: no error"
+      []
+      (written_frames t);
+    read_frames t [ data_frame 1l 1 ];
+    Alcotest.(check (list string))
+      "One byte over the stream window"
+      [ "WINDOW_UPDATE 0 1"; "RST_STREAM 1 3" ]
+      (written_frames t)
+
   (* TODO: test graceful shutdown, allowing lower numbered streams to
      complete. *)
   let suite =
@@ -1406,6 +1569,12 @@ module Server_connection_tests = struct
     ; ( "reset stream before all DATA frames were sent (streaming response)"
       , `Quick
       , test_reset_stream_streaming_response )
+    ; ( "DATA frames that fill the connection window"
+      , `Quick
+      , test_data_frames_fill_connection_window )
+    ; ( "DATA frames that fill a stream window"
+      , `Quick
+      , test_data_frames_fill_stream_window )
     ]
 end
 

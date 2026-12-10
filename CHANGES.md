@@ -1,3 +1,11 @@
+Unreleased
+--------------
+
+- h2 (server): accept a DATA frame that uses up exactly the space left in the
+  connection's flow-control window. The frame was deducted from the window
+  before the check, so a frame larger than half the space left was refused
+  with a stream error (FLOW_CONTROL_ERROR)
+
 0.13.0 2024-09-04
 --------------
 
