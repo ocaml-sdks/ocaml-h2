@@ -1,6 +1,12 @@
 Unreleased
 --------------
 
+- h2 (client): add `Client_connection.cancel_request`, which resets the stream
+  of one request with RST_STREAM (CANCEL by default), given its request body.
+  The request body is closed (pending flushes get `` `Closed ``), and the
+  unread part of the response body is dropped and given back to the
+  connection's flow-control window
+  ([#279](https://github.com/anmonteiro/ocaml-h2/issues/279))
 - h2 (client): set the last stream identifier of the GOAWAY frames that the
   client sends to the last stream the server pushed (0 if none), instead of
   the last stream the client opened

@@ -118,10 +118,17 @@ module Writer = struct
     { faraday : Faraday.t
     ; mutable buffered_bytes : int
     ; writer : Serialize.Writer.t
+    ; stream_id : Stream_identifier.t
+      (* The stream that the body belongs to, if the connection needs to find it
+         from the body; 0 otherwise. *)
     }
 
-  let create buffer ~writer =
-    { faraday = Faraday.of_bigstring buffer; buffered_bytes = 0; writer }
+  let create ?(stream_id = Stream_identifier.connection) buffer ~writer =
+    { faraday = Faraday.of_bigstring buffer
+    ; buffered_bytes = 0
+    ; writer
+    ; stream_id
+    }
 
   let create_empty ~writer =
     let t = create Bigstringaf.empty ~writer in
@@ -160,6 +167,7 @@ module Writer = struct
 
   let is_closed t = Faraday.is_closed t.faraday
   let has_pending_output t = Faraday.has_pending_output t.faraday
+  let stream_id t = t.stream_id
 
   let close_and_drain t =
     Faraday.close t.faraday;

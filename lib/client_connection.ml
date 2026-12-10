@@ -452,8 +452,9 @@ let handle_headers_block
         handle_headers t ~end_stream stream headers
       else if Headers.trailers_valid headers
       then (
-        Respd.deliver_trailer_headers respd headers;
+        (* Before the trailers handler, which may cancel the request. *)
         let response_body = Respd.response_body_exn respd in
+        Respd.deliver_trailer_headers respd headers;
         Body.Reader.close response_body;
         (* The trailers end the response: the HEADERS frame that carries them
          * has the END_STREAM flag set (see {!process_trailer_headers}). *)
@@ -1624,7 +1625,10 @@ let open_request
   let max_frame_size = t.settings.max_frame_size in
   let respd = create_and_add_stream t ~error_handler in
   let request_body =
-    Body.Writer.create (Bigstringaf.create max_frame_size) ~writer:t.writer
+    Body.Writer.create
+      ~stream_id:respd.id
+      (Bigstringaf.create max_frame_size)
+      ~writer:t.writer
   in
   let frame_info =
     Writer.make_frame_info
@@ -1682,6 +1686,44 @@ let request
       request
       ~error_handler
       ~response_handler
+
+let cancel_request t ?(error_code = Error_code.Cancel) request_body =
+  match Scheduler.find t.streams (Body.Writer.stream_id request_body) with
+  | Some
+      ({ state = Active (_, { request_body = request_body'; _ }); _ } as respd)
+    when request_body' == request_body ->
+    (* From RFC7540§7:
+     *   CANCEL (0x8): Used by the endpoint to indicate that the stream is no
+     *   longer needed. *)
+    (match t.receiving_headers_for_stream, respd.state with
+    | ( Some stream_id
+      , Active
+          ( ( Open (PartialHeaders partial_headers)
+            | HalfClosed (PartialHeaders partial_headers)
+            | Open (ActiveMessage { trailers_parser = Some partial_headers; _ })
+            | HalfClosed
+                (ActiveMessage { trailers_parser = Some partial_headers; _ }) )
+          , _ ) )
+      when Stream_identifier.(stream_id === respd.id) ->
+      (* The rest of the header block being received will be decoded, then
+       * dropped. *)
+      t.discarding_headers <- Some partial_headers
+    | _ -> ());
+    (* The bytes of the response that the application won't read go back to
+     * the connection's flow-control window. *)
+    let dropped = Respd.close_and_drain_bodies respd in
+    send_window_update t t.streams (Int32.of_int dropped);
+    Stream.reset_stream respd error_code;
+    (* When its HEADERS frame is not flushed immediately, the writer yields
+     * after a request. The HEADERS frame has to be sent anyway, as the HPACK
+     * encoder's state includes it: it goes out, followed by the RST_STREAM
+     * frame. *)
+    Writer.unyield t.writer;
+    Writer.wakeup t.writer
+  | Some _ | None ->
+    (* The stream is closed already, or the body isn't a request body of this
+     * connection. *)
+    ()
 
 (* XXX: we store PING callbacks in FIFO order. Would it ever be the case that
  * the receipt of a PING frame acknowledges a later callback? If so, we'd need
