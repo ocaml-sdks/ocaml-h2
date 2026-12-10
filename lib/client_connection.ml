@@ -120,7 +120,9 @@ let report_error =
          *   stream that it successfully received from its peer. The GOAWAY frame
          *   includes an error code that indicates why the connection is
          *   terminating. After sending the GOAWAY frame for an error condition,
-         *   the endpoint MUST close the TCP connection. *)
+         *   the endpoint MUST close the TCP connection.
+         *
+         * The streams that the server initiates are the streams it pushes. *)
         let debug_data =
           if String.length data = 0
           then Bigstringaf.empty
@@ -132,10 +134,7 @@ let report_error =
           t.writer
           frame_info
           ~debug_data
-          ~last_stream_id:
-            (if Stream_identifier.(t.current_stream_id === -1l)
-             then Stream_identifier.connection
-             else t.current_stream_id)
+          ~last_stream_id:t.max_pushed_stream_id
           error;
         t.did_send_go_away <- true;
         if error <> Error_code.NoError

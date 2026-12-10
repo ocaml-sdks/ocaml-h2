@@ -1,6 +1,9 @@
 Unreleased
 --------------
 
+- h2 (client): set the last stream identifier of the GOAWAY frames that the
+  client sends to the last stream the server pushed (0 if none), instead of
+  the last stream the client opened
 - h2 (client): handle GOAWAY frames from the server gracefully. Streams above
   the frame's last stream identifier fail with
   `` `Protocol_error (RefusedStream, _) `` (safe to retry); with NO_ERROR, the

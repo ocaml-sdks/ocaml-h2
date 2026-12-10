@@ -1553,7 +1553,7 @@ module Client_connection_tests = struct
       "WINDOW_UPDATE, then GOAWAY"
       [ window_update_frame 8
       ; window_update_frame ~stream_id:1l 8
-      ; goaway_frame_written 3l Error_code.NoError
+      ; goaway_frame_written 0l Error_code.NoError
       ]
       t;
     writer_closed t;
@@ -1572,6 +1572,45 @@ module Client_connection_tests = struct
       !errors;
     Alcotest.(check bool) "Its body is closed" true (Body.Writer.is_closed body);
     check_frames "GOAWAY only" [ goaway_frame_written 0l Error_code.NoError ] t;
+    writer_closed t;
+    reader_closed t
+
+  (* The client's GOAWAY frame has the identifier of the last stream that the
+   * server pushed. *)
+  let test_shutdown_after_push () =
+    let push_handler _ = Ok (fun _ _ -> ()) in
+    let t = create_and_handle_preface ~push_handler () in
+    let errors = ref [] in
+    let _body, _ = post t errors in
+    let _ = written_frames t in
+    let hpack_encoder = Hpack.Encoder.create 4096 in
+    read_response
+      t
+      hpack_encoder
+      ~flags:Flags.(default_flags |> set_end_header)
+      (Response.create `OK);
+    let request =
+      Request.create
+        ~scheme:"http"
+        `GET
+        "/pushed"
+        ~headers:(Headers.of_list [ ":authority", "foo.com" ])
+    in
+    let writer = Writer.create 4096 in
+    Writer.write_push_promise
+      writer
+      hpack_encoder
+      (Writer.make_frame_info ~flags:Flags.(set_end_header default_flags) 1l)
+      ~promised_id:2l
+      request;
+    let wire = Faraday.serialize_to_bigstring (Writer.faraday writer) in
+    let len = Bigstringaf.length wire in
+    Alcotest.(check int)
+      "Read the PUSH_PROMISE frame"
+      len
+      (read t wire ~off:0 ~len);
+    shutdown t;
+    check_frames "GOAWAY" [ goaway_frame_written 2l Error_code.NoError ] t;
     writer_closed t;
     reader_closed t
 
@@ -1597,7 +1636,7 @@ module Client_connection_tests = struct
     check_frames "Stream 1's END_STREAM" [ data_frame ~end_stream:true "" ] t;
     check_frames
       "The connection shuts down"
-      [ goaway_frame_written 1l Error_code.NoError ]
+      [ goaway_frame_written 0l Error_code.NoError ]
       t;
     writer_closed t;
     reader_closed t;
@@ -1613,7 +1652,7 @@ module Client_connection_tests = struct
       "Stream 1 was not processed"
       [ refused ]
       !errors1;
-    check_frames "GOAWAY" [ goaway_frame_written 1l Error_code.NoError ] t;
+    check_frames "GOAWAY" [ goaway_frame_written 0l Error_code.NoError ] t;
     writer_closed t;
     reader_closed t
 
@@ -1655,7 +1694,7 @@ module Client_connection_tests = struct
       "Stream 1's body is closed"
       true
       (Body.Writer.is_closed body1);
-    check_frames "GOAWAY" [ goaway_frame_written 3l Error_code.InternalError ] t;
+    check_frames "GOAWAY" [ goaway_frame_written 0l Error_code.InternalError ] t;
     writer_closed t;
     reader_closed t
 
@@ -1693,7 +1732,7 @@ module Client_connection_tests = struct
     let hpack_encoder = Hpack.Encoder.create 4096 in
     read_response t hpack_encoder (Response.create `OK);
     ready_to_read t;
-    check_frames "GOAWAY" [ goaway_frame_written 3l Error_code.NoError ] t;
+    check_frames "GOAWAY" [ goaway_frame_written 0l Error_code.NoError ] t;
     writer_closed t;
     reader_closed t;
     Alcotest.(check (list error_testable)) "Stream 1 completed" [] !errors1
@@ -1758,7 +1797,7 @@ module Client_connection_tests = struct
     Alcotest.(check bool) "The response body is at EOF" true !eof;
     check_frames
       "GOAWAY, then the unread bytes go back to the connection's window"
-      [ goaway_frame_written 1l Error_code.InternalError
+      [ goaway_frame_written 0l Error_code.InternalError
       ; window_update_frame 6
       ]
       t
@@ -2242,6 +2281,7 @@ module Client_connection_tests = struct
     ; "GOAWAY with an error code", `Quick, test_goaway_error
     ; "GOAWAY twice", `Quick, test_goaway_twice
     ; "request after shutdown", `Quick, test_request_after_shutdown
+    ; "GOAWAY sent after a push", `Quick, test_shutdown_after_push
     ; ( "GOAWAY with a DATA frame being written"
       , `Quick
       , test_goaway_with_data_in_flight )
