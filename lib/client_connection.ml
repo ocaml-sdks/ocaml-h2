@@ -66,8 +66,13 @@ type t =
   ; mutable current_stream_id : Stream_identifier.t
   ; mutable max_pushed_stream_id : Stream_identifier.t
   ; mutable current_server_streams : int
+    (* The number of streams in the "open" or "half-closed" states. *)
+  ; mutable active_streams : int
   ; mutable receiving_headers_for_stream : Stream_identifier.t option
   ; mutable did_send_go_away : bool
+    (* The last stream identifier of the GOAWAY frames received, the lowest
+     * if several were. *)
+  ; mutable go_away_last_stream_id : Stream_identifier.t option
   ; mutable unacked_settings : int
   ; pending_pings : ((unit, [ `EOF ]) result -> unit) Queue.t
   ; error_handler : error -> unit
@@ -167,6 +172,17 @@ let shutdown t =
    *   2^31-1 and a NO_ERROR code. *)
   report_connection_error t Error_code.NoError
 
+let is_going_away t = t.go_away_last_stream_id <> None
+
+(* After a GOAWAY frame from the server, the connection is shut down once the
+ * streams that the server lets complete have completed. This is checked when
+ * the runtime asks for the next read or write operation, rather than when a
+ * stream closes, which can happen while the streams are being iterated. *)
+let shutdown_if_drained t =
+  match t.go_away_last_stream_id with
+  | Some _ when (not t.did_send_go_away) && t.active_streams = 0 -> shutdown t
+  | Some _ | None -> ()
+
 let set_error_and_handle t stream error error_code =
   Respd.report_error stream error error_code;
   Writer.wakeup t.writer
@@ -263,7 +279,8 @@ let handle_push_promise_headers t respd headers =
               ; request_body
               ; response_handler
               ; trailers_handler = ignore
-              } )
+              } );
+        t.active_streams <- t.active_streams + 1
       | Error _ ->
         (* From RFC7540§6.6:
          *   Recipients of PUSH_PROMISE frames can choose to reject promised
@@ -721,12 +738,13 @@ let process_data_frame t { Frame.frame_header; _ } bstr =
 
 let on_close_stream t id ~active closed =
   if active
-  then
+  then (
     (* From RFC7540§5.1.2:
      *   Streams that are in the "open" state or in either of the "half-closed"
      *   states count toward the maximum number of streams that an endpoint is
      *   permitted to open. *)
     t.current_server_streams <- t.current_server_streams - 1;
+    t.active_streams <- t.active_streams - 1);
   Scheduler.mark_for_removal t.streams id closed
 
 let process_priority_frame t { Frame.frame_header; _ } priority =
@@ -1077,15 +1095,91 @@ let process_ping_frame t { Frame.frame_header; _ } payload =
     Writer.write_ping t.writer frame_info payload;
     Writer.wakeup t.writer
 
-let process_goaway_frame t _frame ~last_stream_id:_ ~data error =
+(* Closes an active stream that the server won't process further, without
+ * sending RST_STREAM, and reports [error] to its error handler. *)
+let fail_stream t respd error error_code =
+  let dropped = Respd.close_and_drain_bodies respd in
+  send_window_update t t.streams (Int32.of_int dropped);
+  Stream.finish_stream respd (ResetByThem error_code);
+  Respd.report_error respd error error_code
+
+let process_goaway_frame t _frame ~last_stream_id ~data error =
   let reason =
     match Bigstringaf.length data with
-    | 0 -> None
-    | len -> Some (Bigstringaf.substring data ~off:0 ~len)
+    | 0 -> ""
+    | len -> Bigstringaf.substring data ~off:0 ~len
   in
-  (* TODO(anmonteiro): I think we need to allow lower numbered streams to
-   * complete. *)
-  report_connection_error t ?reason error
+  (* From RFC7540§6.8:
+   *   Endpoints MUST NOT increase the value they send in the last stream
+   *   identifier, since the peers might already have retried unprocessed
+   *   requests on another connection. *)
+  let last_stream_id =
+    match t.go_away_last_stream_id with
+    | Some previous when Stream_identifier.(last_stream_id > previous) ->
+      previous
+    | Some _ | None -> last_stream_id
+  in
+  (* From RFC7540§6.8:
+   *   Receivers of a GOAWAY frame MUST NOT open additional streams on the
+   *   connection [...]. *)
+  t.go_away_last_stream_id <- Some last_stream_id;
+  let unprocessed, remaining =
+    let unprocessed = ref [] in
+    let remaining = ref [] in
+    Scheduler.iter
+      ~f:(fun (Stream { descriptor; _ }) ->
+        match descriptor.state with
+        | Active _ ->
+          if
+            Stream_identifier.(
+              is_request descriptor.id && descriptor.id > last_stream_id)
+          then unprocessed := descriptor :: !unprocessed
+          else remaining := descriptor :: !remaining
+        | Idle | Reserved _ | Closed _ -> ())
+      t.streams;
+    (* In the order of the stream identifiers. *)
+    let by_id (a : Respd.t) (b : Respd.t) = Int32.compare a.id b.id in
+    List.sort by_id !unprocessed, List.sort by_id !remaining
+  in
+  if error <> Error_code.NoError
+  then
+    (* From RFC7540§5.4.1:
+     *   After sending the GOAWAY frame for an error condition, the endpoint
+     *   MUST close the TCP connection.
+     *
+     * The connection-level error handler is called, then the streams that
+     * the server didn't process and the others fail. *)
+    report_connection_error t ~reason error;
+  (* From RFC7540§6.8:
+   *   The last stream identifier in the GOAWAY frame contains the
+   *   highest-numbered stream identifier for which the sender of the GOAWAY
+   *   frame might have taken some action on or might yet take action on. All
+   *   streams up to and including the identified stream might have been
+   *   processed in some way. [...] Activity on streams numbered lower or
+   *   equal to the last stream identifier might still complete successfully.
+   *
+   * From RFC7540§8.1.4:
+   *   The GOAWAY frame indicates the highest stream number that might have
+   *   been processed. Requests on streams with higher numbers are therefore
+   *   guaranteed to be safe to retry.
+   *
+   * The streams that the server didn't process fail as if the server had
+   * refused them with RST_STREAM. *)
+  List.iter
+    (fun respd ->
+       fail_stream
+         t
+         respd
+         (`Protocol_error
+             (Error_code.RefusedStream, "stream not processed before GOAWAY"))
+         Error_code.RefusedStream)
+    unprocessed;
+  if error <> Error_code.NoError
+  then
+    List.iter
+      (fun respd -> fail_stream t respd (`Protocol_error (error, reason)) error)
+      remaining;
+  Writer.wakeup t.writer
 
 let add_window_increment : type a.
   t -> a Scheduler.PriorityTreeNode.node -> int32 -> unit
@@ -1268,8 +1362,10 @@ let create ?(config = Config.default) ?push_handler ~error_handler () =
       ; current_stream_id = -1l
       ; max_pushed_stream_id = 0l
       ; current_server_streams = 0
+      ; active_streams = 0
       ; receiving_headers_for_stream = None
       ; did_send_go_away = false
+      ; go_away_last_stream_id = None
       ; unacked_settings = 0
       ; pending_pings = Queue.create ()
       ; error_handler
@@ -1396,14 +1492,15 @@ let create_h2c
           ; response_handler
           ; trailers_handler = ignore
           } );
+    t.active_streams <- t.active_streams + 1;
     Writer.wakeup t.writer;
     Ok t
   | Error msg -> Error msg
 
-let request
+let open_request
       t
-      ?(flush_headers_immediately = false)
-      ?(trailers_handler = ignore)
+      ~flush_headers_immediately
+      ~trailers_handler
       request
       ~error_handler
       ~response_handler
@@ -1431,6 +1528,7 @@ let request
     Active
       ( Open WaitingForPeer
       , { request; request_body; response_handler; trailers_handler } );
+  t.active_streams <- t.active_streams + 1;
   if not flush_headers_immediately then Writer.yield t.writer;
   Writer.wakeup t.writer;
   (* Closing the request body puts the stream in the half-closed (local) state.
@@ -1438,6 +1536,33 @@ let request
    * state once it verifies that there's no more data to send for the
    * stream. *)
   request_body
+
+let request
+      t
+      ?(flush_headers_immediately = false)
+      ?(trailers_handler = ignore)
+      request
+      ~error_handler
+      ~response_handler
+  =
+  if is_going_away t
+  then (
+    (* From RFC7540§6.8:
+     *   Receivers of a GOAWAY frame MUST NOT open additional streams on the
+     *   connection [...].
+     *
+     * The request fails as if the server had refused its stream. *)
+    error_handler
+      (`Protocol_error (Error_code.RefusedStream, "connection going away"));
+    Body.Writer.create_empty ~writer:t.writer)
+  else
+    open_request
+      t
+      ~flush_headers_immediately
+      ~trailers_handler
+      request
+      ~error_handler
+      ~response_handler
 
 (* XXX: we store PING callbacks in FIFO order. Would it ever be the case that
  * the receipt of a PING frame acknowledges a later callback? If so, we'd need
@@ -1465,6 +1590,7 @@ let ping t ?payload ?(off = 0) callback =
 
 let next_read_operation t =
   Scheduler.tick_closed_streams t.streams;
+  shutdown_if_drained t;
   if Reader.is_closed t.reader then shutdown_reader t;
   match Reader.next t.reader with
   | (`Read | `Close) as operation -> operation
@@ -1519,6 +1645,7 @@ let read_eof t bs ~off ~len =
 let yield_reader _t k = k ()
 
 let next_write_operation t =
+  shutdown_if_drained t;
   flush_request_body t;
   Writer.next t.writer
 
