@@ -1,3 +1,12 @@
+Unreleased
+--------------
+
+- h2: add `Config.initial_connection_window_size`, the size of the
+  connection's flow-control window for receiving, which was always
+  `initial_window_size`. A larger connection window lets other streams go on
+  while one stream's body is not read. The default, `None`, keeps the
+  connection window equal to `initial_window_size`
+
 0.13.0 2024-09-04
 --------------
 

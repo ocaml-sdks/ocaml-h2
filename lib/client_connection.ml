@@ -1288,19 +1288,19 @@ let create ?(config = Config.default) ?push_handler ~error_handler () =
     };
   (* Send the client connection preface *)
   Writer.write_connection_preface t.writer settings;
-  (* If a higher value for initial window size is configured, add more tokens
-   * to the connection (we have no streams at this point) -- the peer is
-   * allowed to send more than the defaults.
+  (* If a higher value for the connection's window is configured (by default,
+   * the initial window size), add more tokens to the connection (we have no
+   * streams at this point) -- the peer is allowed to send more than the
+   * defaults.
    *
    * From RFC7540§6.9.2:
    *   The connection flow-control window can only be changed using
    *   WINDOW_UPDATE frames. *)
-  (if t.config.initial_window_size > Settings.default.initial_window_size
+  (let connection_window_size = Config.connection_window_size t.config in
+   if connection_window_size > Settings.default.initial_window_size
    then
      let diff =
-       Int32.sub
-         t.config.initial_window_size
-         Settings.default.initial_window_size
+       Int32.sub connection_window_size Settings.default.initial_window_size
      in
      send_window_update t t.streams diff);
   t

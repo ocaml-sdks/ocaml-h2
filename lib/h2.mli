@@ -674,7 +674,18 @@ module Config : sig
         the sender will allow the peer to initiate. Defaults to [2^31 - 1] *)
     ; initial_window_size : int32
       (** [initial_window_size] specifies the initial window size for flow control
-        tokens. Defaults to [65535] *)
+        tokens: how many octets the peer may send on each stream before the
+        application reads them. Defaults to [2^27] *)
+    ; initial_connection_window_size : int32 option
+      (** [initial_connection_window_size] specifies the size of the
+        connection's flow-control window for receiving: how many octets the
+        peer may send on all streams together before the application reads
+        them. It can be larger than [initial_window_size], so that a stream
+        whose body is not read does not use up the window of the others.
+        Values below [65535], the initial size of the window in HTTP/2, leave
+        it at [65535], as it can only be increased; the maximum is
+        [2^31 - 1]. Defaults to [None], which gives the connection
+        [initial_window_size] (at least [65535]). *)
     }
 
   val default : t

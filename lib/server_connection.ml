@@ -1143,14 +1143,14 @@ let write_connection_preface t =
    *   SETTINGS frame (Section 6.5) that MUST be the first frame the
    *   server sends in the HTTP/2 connection. *)
   write_settings_frame ~ack:false t settings;
-  (* If a higher value for initial window size is configured, add more
-   * tokens to the connection (we have no streams at this point). *)
-  if t.config.initial_window_size > Settings.default.initial_window_size
+  (* If a higher value for the connection's window is configured (by default,
+   * the initial window size), add more tokens to the connection (we have no
+   * streams at this point). *)
+  let connection_window_size = Config.connection_window_size t.config in
+  if connection_window_size > Settings.default.initial_window_size
   then
     let diff =
-      Int32.sub
-        t.config.initial_window_size
-        Settings.default.initial_window_size
+      Int32.sub connection_window_size Settings.default.initial_window_size
     in
     send_window_update t t.streams diff
 

@@ -40,6 +40,7 @@ type t =
   ; enable_server_push : bool
   ; max_concurrent_streams : int32
   ; initial_window_size : int32
+  ; initial_connection_window_size : int32 option
   }
 
 let default =
@@ -73,7 +74,23 @@ let default =
      * 128 MiB. *)
     (* TODO(anmonteiro): validate the default somewhere. *)
     initial_window_size = Int32.shift_left 1l 27
+  ; (* Indicates the size of the connection's flow-control window for
+     * receiving data, shared by all streams. `None` gives it
+     * `initial_window_size`.
+     *
+     * From RFC7540§6.9.2:
+     *   When an HTTP/2 connection is first established, new streams are
+     *   created with an initial flow-control window size of 65,535 octets.
+     *   The connection flow-control window is also 65,535 octets. [...] The
+     *   connection flow-control window can only be changed using
+     *   WINDOW_UPDATE frames. *)
+    initial_connection_window_size = None
   }
+
+let connection_window_size t =
+  match t.initial_connection_window_size with
+  | Some size -> size
+  | None -> t.initial_window_size
 
 let to_settings
       { read_buffer_size
