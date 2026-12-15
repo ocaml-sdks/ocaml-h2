@@ -338,6 +338,44 @@ let handle_response_headers t stream ~end_stream active_request headers =
     in
     set_error_and_handle t respd (`Malformed_response message) ProtocolError
 
+(* From RFC9113§8.1:
+ *   For a response only, a server MAY send any number of interim responses
+ *   before the HEADERS frame containing a final response. [...] A HEADERS
+ *   frame with the END_STREAM flag set that carries an informational status
+ *   code is malformed (Section 8.1.1).
+ *
+ * An interim response is dropped: the stream waits for the final one. The
+ * status is checked as a string: one that is not a number is left to
+ * [handle_response_headers]. *)
+let is_interim_response respd headers =
+  let is_digit c = c >= '0' && c <= '9' in
+  match respd.Stream.state, Headers.get_multi_pseudo headers "status" with
+  | Active _, [ status ] ->
+    String.length status = 3
+    && status.[0] = '1'
+    && is_digit status.[1]
+    && is_digit status.[2]
+  | _ -> false
+
+let handle_interim_response t ~end_stream respd =
+  match respd.Stream.state with
+  | Active (active_state, active_request) ->
+    if end_stream
+    then
+      set_error_and_handle
+        t
+        respd
+        (`Malformed_response "an interim (1xx) response ends the stream")
+        ProtocolError
+    else
+      respd.state <-
+        Active
+          ( (match active_state with
+            | Open _ -> Open WaitingForPeer
+            | HalfClosed _ -> HalfClosed WaitingForPeer)
+          , active_request )
+  | _ -> assert false
+
 let handle_headers t ~end_stream stream headers =
   let (Scheduler.Stream { descriptor = respd; _ }) = stream in
   (* From RFC7540§5.1.2:
@@ -412,7 +450,9 @@ let handle_headers_block
       then
         (* `handle_headers` will take care of transitioning the stream state *)
         let end_stream = partial_headers.end_stream in
-        handle_headers t ~end_stream stream headers
+        if is_interim_response respd headers
+        then handle_interim_response t ~end_stream respd
+        else handle_headers t ~end_stream stream headers
       else if Headers.trailers_valid headers
       then (
         Respd.deliver_trailer_headers respd headers;

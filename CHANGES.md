@@ -1,3 +1,11 @@
+Unreleased
+--------------
+
+- h2 (client): drop interim (1xx) responses, such as 100 Continue or 103
+  Early Hints, and wait for the final response, instead of taking the first
+  for the response and rejecting the final one as trailers. An interim
+  response that ends the stream is malformed
+
 0.13.0 2024-09-04
 --------------
 

@@ -336,6 +336,65 @@ module Client_connection_tests = struct
     read_response t hpack_encoder (Response.create `OK);
     Alcotest.(check bool) "Response handler called" true !handler_called
 
+  let test_interim_responses () =
+    let t = create_and_handle_preface () in
+    let request = Request.create ~scheme:"http" `GET "/" in
+    let statuses = ref [] in
+    let response_handler (response : Response.t) _response_body =
+      statuses := Status.to_code response.status :: !statuses
+    in
+    let request_body =
+      Client_connection.request
+        t
+        request
+        ~flush_headers_immediately:true
+        ~error_handler:default_error_handler
+        ~response_handler
+    in
+    flush_request t;
+    Body.Writer.close request_body;
+    let _frames, lenv = flush_pending_writes t in
+    report_write_result t (`Ok lenv);
+    let hpack_encoder = Hpack.Encoder.create 4096 in
+    let headers_only = Flags.(default_flags |> set_end_header) in
+    read_response
+      t
+      hpack_encoder
+      ~flags:headers_only
+      (Response.create `Continue);
+    read_response
+      t
+      hpack_encoder
+      ~flags:headers_only
+      (Response.create (Status.of_code 103));
+    Alcotest.(check (list int)) "Interim responses dropped" [] !statuses;
+    read_response t hpack_encoder (Response.create `OK);
+    Alcotest.(check (list int)) "The final response" [ 200 ] !statuses
+
+  let test_interim_response_ending_the_stream () =
+    let t = create_and_handle_preface () in
+    let request = Request.create ~scheme:"http" `GET "/" in
+    let error = ref None in
+    let request_body =
+      Client_connection.request
+        t
+        request
+        ~flush_headers_immediately:true
+        ~error_handler:(fun e -> error := Some e)
+        ~response_handler:(fun _ _ ->
+          Alcotest.fail "No response handler for an interim response")
+    in
+    flush_request t;
+    Body.Writer.close request_body;
+    let _frames, lenv = flush_pending_writes t in
+    report_write_result t (`Ok lenv);
+    let hpack_encoder = Hpack.Encoder.create 4096 in
+    read_response t hpack_encoder (Response.create `Continue);
+    Alcotest.(check bool)
+      "Malformed response"
+      true
+      (match !error with Some (`Malformed_response _) -> true | _ -> false)
+
   let test_data_larger_than_reported () =
     let t = create_and_handle_preface () in
     let request = Request.create ~scheme:"http" `GET "/" in
@@ -1592,6 +1651,10 @@ module Client_connection_tests = struct
       , `Quick
       , test_inadequate_security )
     ; "simple GET request", `Quick, test_simple_get_request
+    ; "interim responses", `Quick, test_interim_responses
+    ; ( "interim response ending the stream"
+      , `Quick
+      , test_interim_response_ending_the_stream )
     ; "data larger than declared", `Quick, test_data_larger_than_reported
     ; "stream error on idle stream", `Quick, test_stream_error_on_idle_stream
     ; "continuation frame (success)", `Quick, test_continuation_frame
