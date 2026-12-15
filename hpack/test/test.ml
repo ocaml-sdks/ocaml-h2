@@ -313,6 +313,28 @@ let test_encode_newline () =
     hs
     decoded_headers
 
+(* An entry larger than the whole table empties it and is not added
+   (RFC7541§4.4): the encoder must not refer to it afterwards, and the indices
+   of the entries added after it must stay right. *)
+let test_entry_larger_than_table () =
+  let encoder = Encoder.create 4096 in
+  let decoder = Decoder.create 4096 in
+  let block hs =
+    let wire = encode_headers encoder hs in
+    let decoded = decode_headers decoder 4096 wire in
+    List.iter2
+      (fun h1 h2 -> Alcotest.(check header_testable "roundtripped" h1 h2))
+      hs
+      decoded
+  in
+  let h name value = { name; value; sensitive = false } in
+  block [ h "x-a" "1" ];
+  block [ h "x-big" (String.make 5000 'c') ];
+  block [ h "x-b" "2" ];
+  block [ h "x-a" "1"; h "x-b" "2" ];
+  block [ h "x-big" (String.make 5000 'c') ];
+  block [ h "x-big" "small" ]
+
 let () =
   let fixtures_dir = "hpack-test-case" in
   let raw_data_dir = Filename.concat fixtures_dir "raw-data" in
@@ -343,5 +365,6 @@ let () =
        ; ( "Encode huffman chars with bit length > 24"
          , `Quick
          , test_encode_newline )
+       ; "An entry larger than the table", `Quick, test_entry_larger_than_table
        ] )
     :: suites)

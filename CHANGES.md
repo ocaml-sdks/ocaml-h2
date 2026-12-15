@@ -1,3 +1,11 @@
+Unreleased
+--------------
+
+- hpack: an entry larger than the dynamic table empties the table and is not
+  added to it; the encoder still recorded it, then referred to an entry the
+  decoder never had and computed wrong indices for the entries added after
+  it, which the decoder rejects
+
 0.13.0 2024-09-04
 --------------
 

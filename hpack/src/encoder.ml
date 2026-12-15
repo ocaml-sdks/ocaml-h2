@@ -92,13 +92,20 @@ let create =
 let add ({ table; lookup_table; next_seq } as encoder) entry =
   let name, value = entry in
   Dynamic_table.add table entry;
-  let map =
-    match HeaderFieldsTbl.find_opt lookup_table name with
-    | Some map -> ValueMap.add value next_seq map
-    | None -> ValueMap.singleton value next_seq
-  in
-  encoder.next_seq <- next_seq + 1;
-  HeaderFieldsTbl.replace lookup_table name map
+  (* From RFC7541§4.4:
+   *   an attempt to add an entry larger than the maximum size causes the table
+   *   to be emptied of all existing entries and results in an empty table.
+   *
+   * Such an entry is not in the table: the encoder must not refer to it. *)
+  if Dynamic_table.entry_size name value <= table.max_size
+  then (
+    let map =
+      match HeaderFieldsTbl.find_opt lookup_table name with
+      | Some map -> ValueMap.add value next_seq map
+      | None -> ValueMap.singleton value next_seq
+    in
+    encoder.next_seq <- next_seq + 1;
+    HeaderFieldsTbl.replace lookup_table name map)
 
 let encode =
   let find_token =
