@@ -1,6 +1,10 @@
 Unreleased
 --------------
 
+- h2 (client): drop interim (1xx) responses, such as 100 Continue or 103
+  Early Hints, and wait for the final response, instead of taking the first
+  for the response and rejecting the final one as trailers. An interim
+  response that ends the stream is malformed
 - h2 (server): close the stream of a response without a body
   (`respond_with_string`/`respond_with_bigstring` with an empty body) sent
   after the request has ended, as for other responses. The stream stayed
