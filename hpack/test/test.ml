@@ -313,6 +313,150 @@ let test_encode_newline () =
     hs
     decoded_headers
 
+(* An entry larger than the whole table empties it and is not added
+   (RFC7541§4.4): the encoder must not refer to it afterwards, and the indices
+   of the entries added after it must stay right. *)
+let test_entry_larger_than_table () =
+  let encoder = Encoder.create 4096 in
+  let decoder = Decoder.create 4096 in
+  let block hs =
+    let wire = encode_headers encoder hs in
+    let decoded = decode_headers decoder 4096 wire in
+    List.iter2
+      (fun h1 h2 -> Alcotest.(check header_testable "roundtripped" h1 h2))
+      hs
+      decoded
+  in
+  let h name value = { name; value; sensitive = false } in
+  block [ h "x-a" "1" ];
+  block [ h "x-big" (String.make 5000 'c') ];
+  block [ h "x-b" "2" ];
+  block [ h "x-a" "1"; h "x-b" "2" ];
+  block [ h "x-big" (String.make 5000 'c') ];
+  block [ h "x-big" "small" ]
+
+(* The sizes that the dynamic table size updates at the start of a block
+   declare. *)
+let size_updates wire =
+  let rec go i acc =
+    if i < String.length wire && Char.code wire.[i] land 0xe0 = 0x20
+    then
+      let v = Char.code wire.[i] land 0x1f in
+      if v < 31
+      then go (i + 1) (v :: acc)
+      else
+        let rec more j v shift =
+          let b = Char.code wire.[j] in
+          let v = v + ((b land 0x7f) lsl shift) in
+          if b land 0x80 = 0 then j + 1, v else more (j + 1) v (shift + 7)
+        in
+        let j, v = more (i + 1) 31 0 in
+        go j (v :: acc)
+    else List.rev acc
+  in
+  go 0 []
+
+let decode_block decoder wire =
+  let parser = Angstrom.Buffered.parse (Decoder.decode_headers decoder) in
+  let state = Angstrom.Buffered.feed parser (`String wire) in
+  match
+    Angstrom.Buffered.state_to_option (Angstrom.Buffered.feed state `Eof)
+  with
+  | Some (Ok headers) -> Some (List.rev headers)
+  | Some (Error _) | None -> None
+
+(* The encoder against two decoders, as a peer changes
+   SETTINGS_HEADER_TABLE_SIZE between header blocks: one whose table follows
+   each new limit at once, and one whose table starts at 4,096 bytes and changes
+   only with the encoder's size updates (RFC9113§4.3.1). Each block must decode
+   to its headers with both; a size update must stay within the limit; after a
+   reduction below the declared size, the next block must start with a size
+   update within the reduced limit, even if the limit went up again since. *)
+let test_table_size_changes () =
+  let limits = [| 0; 60; 256; 1000; 4096; 8192; 65536 |] in
+  let names =
+    [| "x-a"; "x-b"; "idempotency-key"; "authorization"; "cookie" |]
+  in
+  for seed = 1 to 200 do
+    let rng = Random.State.make [| seed |] in
+    let encoder = Encoder.create 4096 in
+    let follows = Decoder.create 65536 in
+    let strict = Decoder.create 65536 in
+    ignore (Decoder.set_capacity strict 4096 : (unit, _) result);
+    let limit = ref 4096 in
+    let lowest = ref 4096 in
+    let declared = ref 4096 in
+    for step = 1 to 50 do
+      let where = Printf.sprintf "seed %d, step %d" seed step in
+      if Random.State.int rng 4 = 0
+      then (
+        let l = limits.(Random.State.int rng (Array.length limits)) in
+        limit := l;
+        lowest := min !lowest l;
+        Encoder.set_capacity encoder l;
+        ignore (Decoder.set_capacity follows l : (unit, _) result))
+      else
+        let value () =
+          match Random.State.int rng 4 with
+          | 0 -> String.make (1 + Random.State.int rng 2000) 'v'
+          | 1 -> string_of_int (Random.State.int rng 1_000_000)
+          | _ -> string_of_int (Random.State.int rng 4)
+        in
+        let hs =
+          List.init
+            (1 + Random.State.int rng 6)
+            (fun _ ->
+               { name = names.(Random.State.int rng (Array.length names))
+               ; value = value ()
+               ; sensitive = Random.State.int rng 8 = 0
+               })
+        in
+        let f = Faraday.create 0x1000 in
+        Encoder.start_block encoder f;
+        List.iter (Encoder.encode_header encoder f) hs;
+        let wire = Faraday.serialize_to_string f in
+        let updates = size_updates wire in
+        List.iter
+          (fun u ->
+             Alcotest.(check bool)
+               (where ^ ": a size update within the limit")
+               true
+               (u <= !limit))
+          updates;
+        if !lowest < !declared
+        then
+          Alcotest.(check bool)
+            (where ^ ": a size update after a reduction")
+            true
+            (match updates with u :: _ -> u <= !lowest | [] -> false);
+        (match List.rev updates with u :: _ -> declared := u | [] -> ());
+        lowest := !limit;
+        let check name decoder =
+          match decode_block decoder wire with
+          | Some decoded ->
+            Alcotest.(check int)
+              (where ^ ": " ^ name ^ ", as many headers")
+              (List.length hs)
+              (List.length decoded);
+            List.iter2
+              (fun h1 h2 ->
+                 Alcotest.(check header_testable (where ^ ": " ^ name) h1 h2))
+              hs
+              decoded
+          | None ->
+            Alcotest.failf
+              "%s: %s, the block does not decode (limit %d, updates [%s], %s)"
+              where
+              name
+              !limit
+              (String.concat "; " (List.map string_of_int updates))
+              (hex_of_string (String.sub wire 0 (min 8 (String.length wire))))
+        in
+        check "a decoder that follows the limit" follows;
+        check "a decoder told by size updates" strict
+    done
+  done
+
 let () =
   let fixtures_dir = "hpack-test-case" in
   let raw_data_dir = Filename.concat fixtures_dir "raw-data" in
@@ -343,5 +487,9 @@ let () =
        ; ( "Encode huffman chars with bit length > 24"
          , `Quick
          , test_encode_newline )
+       ; "An entry larger than the table", `Quick, test_entry_larger_than_table
+       ; ( "Changes of the dynamic table's size, at random"
+         , `Quick
+         , test_table_size_changes )
        ] )
     :: suites)

@@ -47,8 +47,8 @@ module Encoder : sig
 
   val create : int -> t
   (** [create capacity] initializes an encoder with a dynamic table with maximum
-      size [capacity]. This size is an approximation of the memory overhead in
-      bytes.
+      size [capacity], or 4,096 bytes if that is smaller. This size is an
+      approximation of the memory overhead in bytes.
 
       See {{:https://tools.ietf.org/html/rfc7541#section-4.1} RFC7541§4.1} for
       more details. *)
@@ -58,13 +58,22 @@ module Encoder : sig
       buffer [f]. *)
 
   val set_capacity : t -> int -> unit
-  (** [set_capacity encoder capacity] sets [encoder]'s dynamic table size to
-      maximum size [capacity]. This size is an approximation of the memory
-      overhead in bytes.
+  (** [set_capacity encoder capacity] sets the maximum size that the decoder
+      allows for [encoder]'s dynamic table, as SETTINGS_HEADER_TABLE_SIZE
+      gives it. The encoder uses at most 4,096 bytes, HTTP/2's initial size,
+      and tells the decoder of a change at the start of the next header
+      block (see {!start_block}).
 
       See {{:https://tools.ietf.org/html/rfc7540#section-6.5.2} RFC7540§6.5.2}
-      and {{:https://tools.ietf.org/html/rfc7541#section-4.1} RFC7541§4.1} for
+      and {{:https://tools.ietf.org/html/rfc7541#section-4.2} RFC7541§4.2} for
       more details. *)
+
+  val start_block : t -> Faraday.t -> unit
+  (** [start_block encoder f] starts a header block: it writes the dynamic
+      table size updates that a change of size since the last block needs,
+      if any. Call it before the block's first {!encode_header}.
+
+      See {{:https://tools.ietf.org/html/rfc7541#section-4.2} RFC7541§4.2}. *)
 end
 
 module Decoder : sig

@@ -62,6 +62,18 @@ Unreleased
   that the peer's flow-control window doesn't let through yet: END_STREAM now
   waits for them
   ([#278](https://github.com/anmonteiro/ocaml-h2/issues/278))
+- hpack: an entry larger than the dynamic table empties the table and is not
+  added to it; the encoder still recorded it, then referred to an entry the
+  decoder never had and computed wrong indices for the entries added after
+  it, which the decoder rejects
+- hpack, h2: the encoder tells the decoder of a change to the size of its
+  dynamic table, at the start of the next header block, as RFC 7541 requires
+  (the smallest size since the last block, then the final one). It used to
+  apply a new `SETTINGS_HEADER_TABLE_SIZE` silently; after a reduction,
+  RFC 9113 makes the next header block a `COMPRESSION_ERROR` if it does not
+  start with the update. The encoder also keeps its table to 4,096 bytes,
+  the initial size, when the peer allows more. New function
+  `Hpack.Encoder.start_block`
 
 0.13.0 2024-09-04
 --------------
