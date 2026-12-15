@@ -66,7 +66,20 @@ let decode_headers =
       let rec loop i m =
         any_uint8 >>= fun b ->
         let i = i + ((b land 127) lsl m) in
-        if b land 0b1000_0000 == 0b1000_0000 then loop i (m + 7) else return i
+        if b land 0b1000_0000 == 0b1000_0000
+        then
+          if m >= 21
+          then
+            (* From RFC7541§5.1:
+             *   Integer encodings that exceed implementation limits -- in
+             *   value or octet length -- MUST be treated as decoding errors.
+             *
+             * At most four octets after the prefix: the integer stays below
+             * 2^29, so it cannot overflow, even with 31-bit integers, and
+             * become negative. *)
+            fail "HPACK integer too large"
+          else loop i (m + 7)
+        else return i
       in
       loop i 0
   in

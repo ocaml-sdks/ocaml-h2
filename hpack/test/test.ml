@@ -457,6 +457,90 @@ let test_table_size_changes () =
     done
   done
 
+(* What decoding a block gives, as a string: an exception there is a bug. *)
+let decode_outcome decoder wire =
+  match
+    let parser = Angstrom.Buffered.parse (Decoder.decode_headers decoder) in
+    let state = Angstrom.Buffered.feed parser (`String wire) in
+    Angstrom.Buffered.feed state `Eof
+  with
+  | Done (_, Ok _) -> "ok"
+  | Done (_, Error _) | Fail _ -> "error"
+  | Partial _ -> "partial"
+  | exception e -> Printexc.to_string e
+
+(* From RFC7541§5.1: integer encodings that exceed implementation limits are
+   decoding errors. A long one used to overflow and become negative. *)
+let test_long_integers () =
+  let check msg wire =
+    Alcotest.(check string)
+      msg
+      "error"
+      (decode_outcome (Decoder.create 4096) wire)
+  in
+  (* 2^62 + 2^56 - 1 after the prefix: negative with 63-bit integers. *)
+  let long = String.make 8 '\xff' ^ "\x40" in
+  check "an index" ("\xff" ^ long);
+  check "a name index" ("\x7f" ^ long);
+  check "a string length" ("\x40\xff" ^ long);
+  check "a table size" ("\x3f" ^ long);
+  (* Found by the test below. *)
+  check
+    "a block found by fuzzing"
+    "\127\209\164\159\145\148\150\192\174\196~\170\005";
+  (* Four octets after the prefix are still accepted. *)
+  Alcotest.(check string)
+    "a size update of 4096"
+    "ok"
+    (decode_outcome (Decoder.create 4096) "\x3f\xe1\x1f")
+
+(* Random blocks, and valid blocks damaged or cut short, on the same connection:
+   decoding must fail cleanly, never raise. *)
+let test_damaged_blocks () =
+  let rng = Random.State.make [| 42 |] in
+  let names = [| "x-a"; "cookie"; ":path"; "authorization"; "content-type" |] in
+  for i = 1 to 5_000 do
+    let decoder = Decoder.create 4096 in
+    let encoder = Encoder.create 4096 in
+    for _ = 1 to 1 + Random.State.int rng 4 do
+      let f = Faraday.create 256 in
+      for _ = 0 to Random.State.int rng 5 do
+        Encoder.encode_header
+          encoder
+          f
+          { name = names.(Random.State.int rng (Array.length names))
+          ; value =
+              String.init (Random.State.int rng 300) (fun _ ->
+                Char.chr (Random.State.int rng 256))
+          ; sensitive = Random.State.int rng 5 = 0
+          }
+      done;
+      let valid = Faraday.serialize_to_string f in
+      let wire =
+        match Random.State.int rng 3 with
+        | 0 ->
+          String.init (Random.State.int rng 64) (fun _ ->
+            Char.chr (Random.State.int rng 256))
+        | 1 ->
+          let b = Bytes.of_string valid in
+          for _ = 1 to 1 + Random.State.int rng 3 do
+            if Bytes.length b > 0
+            then
+              Bytes.set
+                b
+                (Random.State.int rng (Bytes.length b))
+                (Char.chr (Random.State.int rng 256))
+          done;
+          Bytes.to_string b
+        | _ ->
+          String.sub valid 0 (Random.State.int rng (String.length valid + 1))
+      in
+      match decode_outcome decoder wire with
+      | "ok" | "error" | "partial" -> ()
+      | e -> Alcotest.failf "connection %d: %s on %S" i e wire
+    done
+  done
+
 let () =
   let fixtures_dir = "hpack-test-case" in
   let raw_data_dir = Filename.concat fixtures_dir "raw-data" in
@@ -491,5 +575,7 @@ let () =
        ; ( "Changes of the dynamic table's size, at random"
          , `Quick
          , test_table_size_changes )
+       ; "Integers too long", `Quick, test_long_integers
+       ; "Damaged blocks", `Quick, test_damaged_blocks
        ] )
     :: suites)
