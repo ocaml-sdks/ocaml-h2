@@ -1,3 +1,12 @@
+Unreleased
+--------------
+
+- hpack: the decoder treats an integer longer than four octets after its
+  prefix as a decoding error, as RFC 7541 allows for integers beyond an
+  implementation's limits. A longer one could overflow and become negative,
+  and a negative index raised `Invalid_argument` out of the parser: a peer
+  could make `read` raise with a malformed header block
+
 0.13.0 2024-09-04
 --------------
 
