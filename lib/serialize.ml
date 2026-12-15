@@ -490,16 +490,17 @@ module Writer = struct
     Headers.iter_hpack headers ~f:(fun header ->
       Hpack.Encoder.encode_header hpack_encoder faraday header)
 
-  let with_headers_encoder t f =
+  let with_headers_encoder t hpack_encoder f =
     let faraday = t.headers_encoder in
     if Faraday.pending_bytes faraday > 0
     then failwith "with_headers_encoder: undrained scratch encoder";
+    Hpack.Encoder.start_block hpack_encoder faraday;
     f faraday;
     if Faraday.pending_bytes faraday > 0
     then failwith "with_headers_encoder: scratch encoder not fully drained"
 
   let write_request_like_frame t hpack_encoder ~write_frame frame_info request =
-    with_headers_encoder t (fun faraday ->
+    with_headers_encoder t hpack_encoder (fun faraday ->
       let { Request.meth; target; scheme; headers } = request in
       Hpack.Encoder.encode_header
         hpack_encoder
@@ -538,7 +539,7 @@ module Writer = struct
   let write_response_headers t hpack_encoder frame_info response =
     if not (is_closed t.encoder)
     then
-      with_headers_encoder t (fun faraday ->
+      with_headers_encoder t hpack_encoder (fun faraday ->
         let { Response.status; headers; _ } = response in
         (* From RFC7540§8.1.2.4:
          *   For HTTP/2 responses, a single :status pseudo-header field is
@@ -563,7 +564,7 @@ module Writer = struct
   let write_response_trailers t hpack_encoder frame_info trailers =
     if not (is_closed t.encoder)
     then
-      with_headers_encoder t (fun faraday ->
+      with_headers_encoder t hpack_encoder (fun faraday ->
         (* From RFC7540§8.1:
          *  optionally, one HEADERS frame, followed by zero or more
          *  CONTINUATION frames containing the trailer-part, if present (see

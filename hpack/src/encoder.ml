@@ -47,7 +47,20 @@ type t =
      * dynamic table. The format is name -> (value -> index) *)
   ; lookup_table : int ValueMap.t HeaderFieldsTbl.t
   ; mutable next_seq : int
+  ; mutable smallest : int option
+    (* The smallest size since the last header block, when the size changed: the
+       decoder is told at the next block's start. *)
   }
+
+(* From RFC7541§4.2:
+ *   An encoder can choose to use less capacity than this maximum size (see
+ *   Section 6.3), but the chosen size MUST stay lower than or equal to the
+ *   maximum set by the protocol.
+ *
+ * The encoder keeps to the initial size of HTTP/2's table, 4,096 bytes, when
+ * the decoder allows more: a peer that announces a large table would
+ * otherwise make it keep every header it sent, for the connection's life. *)
+let max_size = 4096
 
 module BinaryFormat = struct
   (* From RFC7541§6.2.3. Literal Header Field Never Indexed
@@ -83,13 +96,16 @@ let create =
       HeaderFieldsTbl.replace lookup_table name map
   in
   fun capacity ->
-    let lookup_table = HeaderFieldsTbl.create capacity in
-    { table = Dynamic_table.create ~on_evict:(on_evict lookup_table) capacity
+    let size = min capacity max_size in
+    let lookup_table = HeaderFieldsTbl.create size in
+    { table = Dynamic_table.create ~on_evict:(on_evict lookup_table) size
     ; lookup_table
     ; next_seq = 0
+    ; (* Both ends start at 4,096 bytes: a smaller table is told. *)
+      smallest = (if size < max_size then Some size else None)
     }
 
-let add ({ table; lookup_table; next_seq } as encoder) entry =
+let add ({ table; lookup_table; next_seq; _ } as encoder) entry =
   let name, value = entry in
   Dynamic_table.add table entry;
   (* From RFC7541§4.4:
@@ -344,5 +360,32 @@ let encode_header =
        *   Section 5.2). *)
       encode_string t value
 
-let set_capacity { table; _ } new_capacity =
-  Dynamic_table.set_capacity table new_capacity
+let set_capacity t new_capacity =
+  let size = min new_capacity max_size in
+  if size <> t.table.max_size
+  then (
+    Dynamic_table.set_capacity t.table size;
+    t.smallest <-
+      Some (match t.smallest with Some s -> min s size | None -> size))
+
+(* From RFC7541§4.2:
+ *   A change in the maximum size of the dynamic table is signaled via a
+ *   dynamic table size update (see Section 6.3). This dynamic table size
+ *   update MUST occur at the beginning of the first header block following
+ *   the change to the dynamic table size. [...] In the case that this size
+ *   is changed more than once in this interval, the smallest maximum table
+ *   size that occurs in that interval MUST be signaled in a dynamic table
+ *   size update. The final maximum size is always signaled, resulting in at
+ *   most two dynamic table size updates. *)
+let start_block t f =
+  match t.smallest with
+  | None -> ()
+  | Some smallest ->
+    t.smallest <- None;
+    let size = t.table.max_size in
+    (* From RFC7541§6.3:
+     *   A dynamic table size update starts with the '001' 3-bit pattern,
+     *   followed by the new maximum size, represented as an integer with a
+     *   5-bit prefix (see Section 5.1). *)
+    if smallest < size then encode_int f 0b0010_0000 5 smallest;
+    encode_int f 0b0010_0000 5 size

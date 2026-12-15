@@ -305,6 +305,55 @@ module Client_connection_tests = struct
     reader_closed t;
     Alcotest.(check bool) "Error handler got called" true !error_handler_called
 
+  (* From RFC7541§4.2: a change of the size of the dynamic table is signaled at
+     the start of the next header block; if the size changed more than once, the
+     smallest size is signaled, then the final one. *)
+  let test_header_table_size_update () =
+    let t = create_and_handle_preface ~settings:[ HeaderTableSize 0 ] () in
+    let settings s =
+      let frame = preface ~settings:s in
+      let len = String.length frame in
+      Alcotest.(check int)
+        "read the SETTINGS frame"
+        len
+        (read t (bs_of_string frame) ~off:0 ~len);
+      (* The acknowledgment. *)
+      let _, lenv = flush_pending_writes t in
+      report_write_result t (`Ok lenv)
+    in
+    let block_start msg expected =
+      let request = Request.create ~scheme:"http" `GET "/" in
+      let request_body =
+        Client_connection.request
+          t
+          request
+          ~flush_headers_immediately:true
+          ~error_handler:default_error_handler
+          ~response_handler:(fun _ _ -> ())
+      in
+      Body.Writer.close request_body;
+      let frames, lenv = flush_pending_writes t in
+      report_write_result t (`Ok lenv);
+      match (List.hd frames).Frame.frame_payload with
+      | Headers (_, block) ->
+        let n = String.length expected in
+        Alcotest.(check string)
+          msg
+          (Hex.show (Hex.of_string expected))
+          (Hex.show (Hex.of_string (Bigstringaf.substring block ~off:0 ~len:n)))
+      | _ -> Alcotest.fail "Expected a HEADERS frame"
+    in
+    (* The first byte of a block without a size update: an indexed field. *)
+    block_start "a size update to 0" "\x20\x82";
+    block_start "no size update" "\x82";
+    settings [ HeaderTableSize 100 ];
+    block_start "a size update to 100" "\x3f\x45\x82";
+    settings [ HeaderTableSize 65536 ];
+    block_start "a size update to 4096, no more" "\x3f\xe1\x1f\x82";
+    settings [ HeaderTableSize 0 ];
+    settings [ HeaderTableSize 4096 ];
+    block_start "a size update to 0, then to 4096" "\x20\x3f\xe1\x1f\x82"
+
   let test_simple_get_request () =
     let t = create_and_handle_preface () in
     let request = Request.create ~scheme:"http" `GET "/" in
@@ -1587,6 +1636,7 @@ module Client_connection_tests = struct
   let suite =
     [ "initial reader state", `Quick, test_initial_reader_state
     ; "set up client connection", `Quick, test_set_up_connection
+    ; "dynamic table size updates", `Quick, test_header_table_size_update
     ; "invalid connection preface from the server", `Quick, test_invalid_preface
     ; ( "invalid connection preface from the server in the form of goaway frame"
       , `Quick
