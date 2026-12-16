@@ -163,6 +163,10 @@ Unreleased
 - h2: setting values from 2^31 up are read as unsigned. They were negative:
   a HEADER_TABLE_SIZE of 0xffffffff made `read` raise `Invalid_argument`
   from the HPACK encoder, in the client and the server
+- h2: a frame for a stream whose response was received in full no longer
+  calls the stream's error handler. It was called only while the closed
+  stream was still tracked, so the outcome depended on how the peer's bytes
+  were split across reads
 
 0.13.0 2024-09-04
 --------------
