@@ -825,6 +825,45 @@ module Server_connection_tests = struct
       false
       !error_handler_called
 
+  (* Requests with headers that RFC9113§8.2 makes malformed reach the error
+     handler, not the request handler. *)
+  let test_invalid_request_headers () =
+    List.iter
+      (fun (what, headers, malformed) ->
+         let error_handler_called = ref false in
+         let request_handler_called = ref false in
+         let error_handler ?request:_ error handle =
+           error_handler_called := true;
+           Alcotest.(check bool)
+             "request was malformed"
+             true
+             (error = `Bad_request);
+           let body = handle Headers.empty in
+           Body.Writer.close body
+         in
+         let request_handler reqd =
+           request_handler_called := true;
+           Reqd.respond_with_string reqd (Response.create `OK) ""
+         in
+         let t = create_and_handle_preface ~error_handler request_handler in
+         read_request
+           t
+           (Request.create
+              ~headers:(Headers.of_list headers)
+              ~scheme:"https"
+              `GET
+              "/");
+         Alcotest.(check (pair bool bool))
+           what
+           (malformed, not malformed)
+           (!error_handler_called, !request_handler_called))
+      [ "a value with CR and LF", [ "x-a", "b\r\nx-b: c" ], true
+      ; "a value with NUL", [ "x-a", "b\000c" ], true
+      ; "a name with a space", [ "x a", "b" ], true
+      ; "upgrade", [ "upgrade", "websocket" ], true
+      ; "bytes from 0x80 in a value", [ "x-a", "caf\xc3\xa9" ], false
+      ]
+
   let test_connect_malformed () =
     let error_handler_called = ref false in
     let error_handler ?request:_ error handle =
@@ -1806,6 +1845,7 @@ module Server_connection_tests = struct
     ; "server push", `Quick, test_server_push
     ; "CONNECT method", `Quick, test_connect
     ; "CONNECT method (malformed)", `Quick, test_connect_malformed
+    ; "invalid request headers", `Quick, test_invalid_request_headers
     ; ( "Client sends 0 max concurrent streams"
       , `Quick
       , test_client_max_concurrent_streams )
