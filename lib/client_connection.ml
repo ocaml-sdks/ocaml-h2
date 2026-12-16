@@ -447,6 +447,10 @@ let create_partial_headers t flags headers_block =
        * frame. *)
       2 * headers_block_length
   in
+  (* The fragment in the HEADERS frame can be empty, the block coming in
+   * CONTINUATION frames. Angstrom wants a buffer of at least one byte, and
+   * cannot grow a buffer of one byte: it multiplies its size by 3/2. *)
+  let initial_buffer_size = max 2 initial_buffer_size in
   { Stream.parse_state =
       AB.parse
         ~initial_buffer_size

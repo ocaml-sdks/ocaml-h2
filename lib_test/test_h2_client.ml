@@ -1391,6 +1391,27 @@ module Client_connection_tests = struct
       (String.concat "" data_frames);
     report_write_result t (`Ok lenv)
 
+  let test_empty_headers_frame () =
+    (* An empty HEADERS frame, the header block in a CONTINUATION frame. *)
+    let t = create_and_handle_preface ~error_handler:(fun _ -> ()) () in
+    let status = ref None in
+    let body =
+      Client_connection.request
+        t
+        (Request.create ~scheme:"http" `GET "/")
+        ~flush_headers_immediately:true
+        ~error_handler:(fun _ -> ())
+        ~response_handler:(fun response _ -> status := Some response.status)
+    in
+    Body.Writer.close body;
+    flush_request t;
+    let wire =
+      "\x00\x00\x00\x01\x01\x00\x00\x00\x01"
+      ^ "\x00\x00\x01\x09\x04\x00\x00\x00\x01\x88"
+    in
+    ignore (read t (bs_of_string wire) ~off:0 ~len:(String.length wire) : int);
+    Alcotest.(check bool) "Response handled" true (!status = Some `OK)
+
   let test_header_buffer_sharing () =
     let t = create_and_handle_preface () in
     let request1 =
@@ -1638,6 +1659,7 @@ module Client_connection_tests = struct
     ; ( "fragmented request body chunking"
       , `Quick
       , test_fragmented_request_body_chunking )
+    ; "an empty HEADERS frame", `Quick, test_empty_headers_frame
     ; ( "don't flush headers immediately"
       , `Quick
       , test_dont_flush_headers_immediately )

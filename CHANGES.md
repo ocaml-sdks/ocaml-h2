@@ -1,3 +1,11 @@
+Unreleased
+--------------
+
+- h2: a HEADERS frame with an empty header block fragment, the block coming
+  in CONTINUATION frames, made `read` raise `Failure` (Angstrom refuses an
+  initial buffer of 0 bytes). The buffer has at least 2 bytes now: Angstrom
+  cannot grow a buffer of 1 byte, and loops for ever
+
 0.13.0 2024-09-04
 --------------
 

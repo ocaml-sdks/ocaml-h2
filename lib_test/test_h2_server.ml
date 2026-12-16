@@ -615,6 +615,18 @@ module Server_connection_tests = struct
   let data_request_handler reqd =
     Reqd.respond_with_string reqd (Response.create `OK) "Some data"
 
+  let test_empty_headers_frame () =
+    (* An empty HEADERS frame, the header block in a CONTINUATION frame. *)
+    let handler_called = ref false in
+    let t =
+      create_and_handle_preface ~error_handler (fun _ -> handler_called := true)
+    in
+    read_string
+      t
+      ("\x00\x00\x00\x01\x01\x00\x00\x00\x01"
+      ^ "\x00\x00\x03\x09\x04\x00\x00\x00\x01\x82\x86\x84");
+    Alcotest.(check bool) "Request handled" true !handler_called
+
   let test_dependent_stream () =
     let t = create_and_handle_preface ~error_handler data_request_handler in
     let hpack_encoder = Hpack.Encoder.create 4096 in
@@ -1398,6 +1410,7 @@ module Server_connection_tests = struct
       , test_reading_request_body )
     ; "accepting multiple RST_STREAM frames", `Quick, test_rst_stream_frames
     ; "flow control", `Quick, test_flow_control
+    ; "an empty HEADERS frame", `Quick, test_empty_headers_frame
     ; ( "flow control -- can send empty data frame"
       , `Quick
       , test_flow_control_can_send_empty_data_frame )
