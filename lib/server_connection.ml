@@ -142,6 +142,25 @@ let report_error t = function
        * processed: the reader closes now, not once the GOAWAY frame is
        * written. *)
       if error <> Error_code.NoError then shutdown_reader t;
+      if error <> Error_code.NoError
+      then
+        (* The streams still open get no more frames: they fail too, or their
+         * request bodies would wait for ever. *)
+        Scheduler.iter
+          ~f:(fun (Scheduler.Stream { descriptor; _ }) ->
+            match descriptor.Stream.state with
+            | Active (Open (FullHeaders | ActiveMessage _), _)
+            | Active (HalfClosed _, _) ->
+              let failure =
+                if error = Error_code.InternalError
+                then `Internal_server_error
+                else `Bad_request
+              in
+              Reqd.report_error descriptor failure error
+            | Idle | Reserved _ | Closed _
+            | Active (Open (WaitingForPeer | PartialHeaders _), _) ->
+              ())
+          t.streams;
       wakeup_writer t)
   | StreamError (stream_id, error) ->
     (match Scheduler.find t.streams stream_id with

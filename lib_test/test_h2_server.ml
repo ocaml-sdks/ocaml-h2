@@ -667,6 +667,7 @@ module Server_connection_tests = struct
       "The client's SETTINGS set it"
       32768
       (largest (Some Settings.[ MaxFrameSize 32768 ]))
+
   let test_frames_after_connection_error () =
     (* A PING on a stream, a connection error, then a request, in the same
      * read: the request is not processed (RFC7540§5.4.1). *)
@@ -695,6 +696,33 @@ module Server_connection_tests = struct
       ("\x00\x00\x00\x01\x01\x00\x00\x00\x01"
       ^ "\x00\x00\x03\x09\x04\x00\x00\x00\x01\x82\x86\x84");
     Alcotest.(check bool) "Request handled" true !handler_called
+
+  let test_connection_error_fails_streams () =
+    (* A request whose body has not ended, then a connection error: the request
+     * fails, and its body ends, where it waited for ever. *)
+    let failure = ref None in
+    let body_ended = ref false in
+    let error_handler ?request:_ error handle =
+      failure := Some error;
+      Body.Writer.close (handle Headers.empty)
+    in
+    let request_handler reqd =
+      Body.Reader.schedule_read
+        (Reqd.request_body reqd)
+        ~on_eof:(fun () -> body_ended := true)
+        ~on_read:(fun _ ~off:_ ~len:_ -> ())
+    in
+    let t = create_and_handle_preface ~error_handler request_handler in
+    read_string
+      t
+      (request_to_string ~body:"" (Request.create ~scheme:"http" `POST "/")
+      ^ "\x00\x00\x08\x06\x00\x00\x00\x00\x01"
+      ^ String.make 8 'p');
+    Alcotest.(check bool)
+      "The request failed"
+      true
+      (match !failure with Some `Bad_request -> true | _ -> false);
+    Alcotest.(check bool) "Its body ended" true !body_ended
 
   let test_dependent_stream () =
     let t = create_and_handle_preface ~error_handler data_request_handler in
@@ -1951,6 +1979,9 @@ module Server_connection_tests = struct
       , `Quick
       , test_frames_after_connection_error )
     ; "an empty HEADERS frame", `Quick, test_empty_headers_frame
+    ; ( "a connection error fails the open streams"
+      , `Quick
+      , test_connection_error_fails_streams )
     ; ( "flow control -- can send empty data frame"
       , `Quick
       , test_flow_control_can_send_empty_data_frame )

@@ -127,7 +127,7 @@ let report_error =
     (* No PING acknowledgement can be read anymore. *)
     fail_pending_pings t
   in
-  fun t e ->
+  fun ?(fail_streams = true) t e ->
     match e with
     | Error.ConnectionError (error, data) ->
       if not t.did_send_go_away
@@ -164,7 +164,22 @@ let report_error =
          * written. *)
         if error <> Error_code.NoError then shutdown_reader t;
         if error <> Error_code.NoError
-        then t.error_handler (`Protocol_error (error, data));
+        then (
+          t.error_handler (`Protocol_error (error, data));
+          (* The streams still open get no more frames: they fail too, as on
+           * an unexpected EOF, where they would wait for ever. *)
+          if fail_streams
+          then
+            Scheduler.iter
+              ~f:(fun (Stream { descriptor; _ }) ->
+                match descriptor.state with
+                | Idle | Reserved _ | Closed _ -> ()
+                | Active _ ->
+                  Respd.report_error
+                    descriptor
+                    (`Protocol_error (error, data))
+                    error)
+              t.streams);
         Writer.flush t.writer (fun _reason ->
           (* XXX: We need to allow lower numbered streams to complete before
            * shutting down. *)
@@ -184,8 +199,8 @@ let report_error =
           Writer.write_rst_stream t.writer frame_info error);
       Writer.wakeup t.writer
 
-let report_connection_error t ?(reason = "") error =
-  report_error t (ConnectionError (error, reason))
+let report_connection_error ?fail_streams t ?(reason = "") error =
+  report_error ?fail_streams t (ConnectionError (error, reason))
 
 let report_stream_error t stream_id error =
   report_error t (StreamError (stream_id, error))
@@ -1408,7 +1423,7 @@ let process_goaway_frame t _frame ~last_stream_id ~data error =
      *
      * The connection-level error handler is called, then the streams that
      * the server didn't process and the others fail. *)
-    report_connection_error t ~reason error;
+    report_connection_error ~fail_streams:false t ~reason error;
   (* From RFC7540§6.8:
    *   The last stream identifier in the GOAWAY frame contains the
    *   highest-numbered stream identifier for which the sender of the GOAWAY

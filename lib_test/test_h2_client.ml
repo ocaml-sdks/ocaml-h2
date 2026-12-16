@@ -618,12 +618,13 @@ module Client_connection_tests = struct
     let request = Request.create ~scheme:"http" `GET "/" in
     let handler_called = ref false in
     let response_handler _response _response_body = handler_called := true in
+    let request_failed = ref false in
     let request_body =
       Client_connection.request
         t
         request
         ~flush_headers_immediately:true
-        ~error_handler:default_error_handler
+        ~error_handler:(fun _ -> request_failed := true)
         ~response_handler
     in
     flush_request t;
@@ -648,6 +649,7 @@ module Client_connection_tests = struct
     in
     read_frames t [ headers; continuation ];
     Alcotest.(check bool) "Error handler called" true !error_handler_called;
+    Alcotest.(check bool) "Request failed" true !request_failed;
     let frames, _ = flush_pending_writes t in
     let frame = List.hd frames in
     Alcotest.(check bool)
@@ -2354,7 +2356,9 @@ module Client_connection_tests = struct
     report_write_result t (`Ok lenv);
     List.filter_map
       (fun Frame.{ frame_payload; _ } ->
-         match frame_payload with Frame.Data bs -> Some (Bigstringaf.length bs) | _ -> None)
+         match frame_payload with
+         | Frame.Data bs -> Some (Bigstringaf.length bs)
+         | _ -> None)
       frames
 
   let test_peer_max_frame_size () =
@@ -2378,6 +2382,7 @@ module Client_connection_tests = struct
          (request_body_frame_sizes
             ~settings:Settings.[ MaxFrameSize 32768 ]
             config))
+
   let test_frames_after_connection_error () =
     (* From RFC7540§5.4.1:
      *   A connection error is any error that prevents further processing of
@@ -2436,6 +2441,44 @@ module Client_connection_tests = struct
     in
     ignore (read t (bs_of_string wire) ~off:0 ~len:(String.length wire) : int);
     Alcotest.(check bool) "Response handled" true (!status = Some `OK)
+
+  let test_connection_error_fails_streams () =
+    (* A response head, then a connection error: the request fails, where its
+     * body waited for ever. *)
+    let t = create_and_handle_preface ~error_handler:(fun _ -> ()) () in
+    let request_error = ref None in
+    let body =
+      Client_connection.request
+        t
+        (Request.create ~scheme:"http" `GET "/")
+        ~flush_headers_immediately:true
+        ~error_handler:(fun e -> request_error := Some e)
+        ~response_handler:(fun _ body ->
+          Body.Reader.schedule_read
+            body
+            ~on_eof:ignore
+            ~on_read:(fun _ ~off:_ ~len:_ -> ()))
+    in
+    Body.Writer.close body;
+    flush_request t;
+    let writer = Writer.create 4096 in
+    Writer.write_response_headers
+      writer
+      (Hpack.Encoder.create 4096)
+      (Writer.make_frame_info ~flags:Flags.(default_flags |> set_end_header) 1l)
+      (Response.create `OK);
+    let wire =
+      Faraday.serialize_to_string (Writer.faraday writer)
+      ^ "\x00\x00\x08\x06\x00\x00\x00\x00\x01"
+      ^ String.make 8 'p'
+    in
+    ignore (read t (bs_of_string wire) ~off:0 ~len:(String.length wire) : int);
+    Alcotest.(check bool)
+      "The request failed"
+      true
+      (match !request_error with
+      | Some (`Protocol_error (Error_code.ProtocolError, _)) -> true
+      | _ -> false)
 
   let test_header_buffer_sharing () =
     let t = create_and_handle_preface () in
@@ -3901,6 +3944,9 @@ module Client_connection_tests = struct
       , `Quick
       , test_frames_after_connection_error )
     ; "an empty HEADERS frame", `Quick, test_empty_headers_frame
+    ; ( "a connection error fails the open streams"
+      , `Quick
+      , test_connection_error_fails_streams )
     ; ( "don't flush headers immediately"
       , `Quick
       , test_dont_flush_headers_immediately )
