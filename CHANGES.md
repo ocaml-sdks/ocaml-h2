@@ -1,3 +1,18 @@
+Unreleased
+--------------
+
+- h2: check header names and values as RFC 9113 §8.2 asks: a name with
+  control characters, spaces, uppercase letters or bytes from 0x80, or a
+  value with NUL, CR or LF, makes a request or a response malformed, as
+  do the connection-specific headers `Keep-Alive`, `Proxy-Connection`,
+  `Transfer-Encoding` and `Upgrade`, besides `Connection`
+- h2 (client): reject malformed response headers, which were not checked:
+  the error handler gets `` `Malformed_response ``, and the response
+  handler is not called
+- h2 (server): an h2c upgrade drops the connection-specific headers of the
+  HTTP/1.1 request and those that its `Connection` header names, such as
+  `HTTP2-Settings`, where it only dropped `Connection`
+
 0.13.0 2024-09-04
 --------------
 
