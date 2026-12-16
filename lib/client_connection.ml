@@ -279,6 +279,15 @@ let handle_response_headers t stream ~end_stream active_request headers =
    * Note: in the branches where a malformed response is detected, the response
    * handler is not called. *)
   match Headers.get_multi_pseudo headers "status" with
+  | [ _ ] when not (Headers.valid_response_headers headers) ->
+    (* From RFC9113§8.2.1:
+     *   A request or response that contains a field that violates any of
+     *   these conditions MUST be treated as malformed (Section 8.1.1). *)
+    set_error_and_handle
+      t
+      respd
+      (`Malformed_response "invalid response headers")
+      ProtocolError
   | [ status ] ->
     let response = Response.create ~headers (Status.of_string status) in
     (* Note: we don't need to check for `end_stream` flag + a non-zero body
@@ -419,11 +428,15 @@ let handle_headers_block
         let response_body = Respd.response_body_exn respd in
         Body.Reader.close response_body)
       else
-        (* From RFC7540§8.1.2.1:
-         *   Pseudo-header fields MUST NOT appear in trailers. Endpoints MUST
-         *   treat a request or response that contains undefined or invalid
-         *   pseudo-header fields as malformed (Section 8.1.2.6). *)
-        let message = "Pseudo-header fields must not appear in trailers" in
+        (* From RFC7540§8.1.2.6:
+         *   Malformed requests or responses that are detected MUST be
+         *   treated as a stream error (Section 5.4.2) of type
+         *   PROTOCOL_ERROR. *)
+        let message =
+          Option.value
+            (Headers.trailers_error headers)
+            ~default:"Invalid trailers"
+        in
         set_error_and_handle t respd (`Malformed_response message) ProtocolError
     (* From RFC7540§4.3:
      *   A decoding error in a header block MUST be treated as a connection

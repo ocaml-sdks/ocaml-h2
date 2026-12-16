@@ -164,8 +164,71 @@ module Pseudo = struct
   let reserved_response = [ ":status" ]
 
   (* 0x3A is the char code for `:` *)
-  let is_pseudo name = Char.code (String.unsafe_get name 0) = 0x3A
+  let is_pseudo name =
+    String.length name > 0 && Char.code (String.unsafe_get name 0) = 0x3A
 end
+
+(* From RFC9113§8.2.1:
+ *   A field name MUST NOT contain characters in the ranges 0x00-0x20,
+ *   0x41-0x5a, or 0x7f-0xff (all ranges inclusive). This specifically
+ *   excludes all non-visible ASCII characters, ASCII SP (0x20), and
+ *   uppercase characters ('A' to 'Z', ASCII 0x41 to 0x5a).
+ *
+ *   With the exception of pseudo-header fields (Section 8.3), which have a
+ *   name that starts with a single colon, field names MUST NOT include a
+ *   colon (ASCII COLON, 0x3a).
+ *
+ * From RFC9110§5.1:
+ *   field-name = token
+ *
+ * and RFC9110§5.6.2:
+ *   tchar = "!" / "#" / "$" / "%" / "&" / "'" / "*" / "+" / "-" / "." /
+ *     "^" / "_" / "`" / "|" / "~" / DIGIT / ALPHA
+ *
+ * The name is a token, not empty, in lowercase, after the colon of a
+ * pseudo-header field. This excludes the characters above, and also the
+ * delimiters, such as '{' or '"', as HTTP/1.1 parsers do. *)
+let valid_field_name name =
+  let len = String.length name in
+  let start = if Pseudo.is_pseudo name then 1 else 0 in
+  len > start
+  &&
+  let rec loop i =
+    i >= len
+    || ((match String.unsafe_get name i with
+          | 'a' .. 'z' | '0' .. '9' -> true
+          | '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^'
+          | '_' | '`' | '|' | '~' ->
+            true
+          | _ -> false)
+       && loop (i + 1))
+  in
+  loop start
+
+(* From RFC9113§8.2.1:
+ *   A field value MUST NOT contain the zero value (ASCII NUL, 0x00), line
+ *   feed (ASCII LF, 0x0a), or carriage return (ASCII CR, 0x0d) at any
+ *   position.
+ *
+ * The same section also forbids whitespace at the start and the end of a
+ * value; that is not checked, as some servers send it. *)
+let valid_field_value value =
+  not (String.exists (fun c -> c = '\000' || c = '\n' || c = '\r') value)
+
+(* From RFC9113§8.2.2:
+ *   An endpoint MUST NOT generate an HTTP/2 message containing
+ *   connection-specific header fields. This includes the Connection header
+ *   field and those listed as having connection-specific semantics in
+ *   Section 7.6.1 of [HTTP] (that is, Proxy-Connection, Keep-Alive,
+ *   Transfer-Encoding, and Upgrade). Any message containing
+ *   connection-specific header fields MUST be treated as malformed. *)
+let connection_specific =
+  [ "connection"
+  ; "proxy-connection"
+  ; "keep-alive"
+  ; "transfer-encoding"
+  ; "upgrade"
+  ]
 
 (* Headers are stored in reverse transmission order. Iterate in wire/HPACK order
  * without allocating an intermediate reversed list. *)
@@ -187,8 +250,10 @@ let fold ~f ~init t =
 let exists ~f t = List.exists (fun { name; value; _ } -> f name value) t
 
 let valid_headers ?(is_request = true) t =
-  match get t "connection", get t "TE" with
-  | Some _, _ ->
+  match
+    List.exists (fun name -> mem t name) connection_specific, get t "TE"
+  with
+  | true, _ ->
     (* From RFC7540§8.1.2.2:
      *   HTTP/2 does not use the Connection header field to indicate
      *   connection-specific header fields; in this protocol,
@@ -209,7 +274,9 @@ let valid_headers ?(is_request = true) t =
     let invalid =
       try
         iter_hpack
-          ~f:(fun { name; _ } ->
+          ~f:(fun { name; value; _ } ->
+            if not (valid_field_name name && valid_field_value value)
+            then raise Invalid_headers;
             let is_pseudo = Pseudo.is_pseudo name in
             let pseudo_did_end = !pseudo_ended in
             if (not is_pseudo) && not pseudo_did_end then pseudo_ended := true;
@@ -289,25 +356,40 @@ let method_path_and_scheme_or_malformed t =
     if valid_request_headers t then `Valid (meth, path, scheme) else `Malformed
   | _ -> `Malformed
 
-let trailers_valid t =
-  let invalid =
-    exists
-      ~f:(fun name _ ->
-        (* From RFC7540§8.1.2:
-         *   [...] header field names MUST be converted to lowercase prior to
-         *   their encoding in HTTP/2. A request or response containing
-         *   uppercase header field names MUST be treated as malformed
-         *   (Section 8.1.2.6). *)
-        (not (CI.is_lowercase name))
-        ||
-        (* From RFC7540§8.1.2.1:
-         * Pseudo-header fields MUST NOT appear in trailers. Endpoints MUST
-         * treat a request or response that contains undefined or invalid
-         * pseudo-header fields as malformed (Section 8.1.2.6). *)
-        Pseudo.is_pseudo name)
-      t
+(* What makes trailers invalid, if anything: the first invalid field, in
+ * transmission order. *)
+let trailers_error t =
+  let error name value =
+    if Pseudo.is_pseudo name
+    then
+      (* From RFC7540§8.1.2.1:
+       * Pseudo-header fields MUST NOT appear in trailers. Endpoints MUST
+       * treat a request or response that contains undefined or invalid
+       * pseudo-header fields as malformed (Section 8.1.2.6). *)
+      Some "Pseudo-header fields must not appear in trailers"
+    else if not (valid_field_name name)
+    then
+      (* [valid_field_name] also rejects uppercase names. From RFC7540§8.1.2:
+       *   [...] header field names MUST be converted to lowercase prior to
+       *   their encoding in HTTP/2. A request or response containing
+       *   uppercase header field names MUST be treated as malformed
+       *   (Section 8.1.2.6). *)
+      Some "Invalid field name in trailers"
+    else if not (valid_field_value value)
+    then Some "Invalid field value in trailers"
+    else None
   in
-  not invalid
+  let exception Found of string in
+  try
+    iter_hpack
+      ~f:(fun { name; value; _ } ->
+        match error name value with Some e -> raise (Found e) | None -> ())
+      t;
+    None
+  with
+  | Found e -> Some e
+
+let trailers_valid t = trailers_error t = None
 
 let is_valid_h2c_connection connection =
   let values = String.split_on_char ',' connection in
@@ -332,10 +414,28 @@ let of_http1 ~headers ~meth ~target =
     (* From RFC7540§8.1.2.3:
      *   Clients that generate HTTP/2 requests directly SHOULD use the
      *   :authority pseudo-header field instead of the Host header field. *)
+    (* From RFC9110§7.6.1:
+     *   [...] the Connection header field [lists] the names of the
+     *   connection options [...]. A proxy or gateway MUST [...] remove each
+     *   of those fields.
+     *
+     * In an upgrade to h2c, that is HTTP2-Settings (RFC7540§3.2.1). *)
+    let options =
+      List.concat_map
+        (fun v ->
+           List.map
+             (fun o -> String.lowercase_ascii (String.trim o))
+             (String.split_on_char ',' v))
+        (Headers.get_multi headers "connection")
+    in
     let headers =
       Headers.fold
         ~f:(fun name value acc ->
-          if CI.equal name "host" || CI.equal name "connection"
+          let lname = String.lowercase_ascii name in
+          if
+            lname = "host"
+            || List.mem lname connection_specific
+            || List.mem lname options
           then
             (* From RFC7540§8.1.2.2:
              *   HTTP/2 does not use the Connection header field to indicate
