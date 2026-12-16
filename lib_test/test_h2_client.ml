@@ -1584,6 +1584,64 @@ module Client_connection_tests = struct
       ~on_eof:(fun () -> did_eof := true);
     Alcotest.(check bool) "on_eof called" true !did_eof
 
+  (* Chunks that arrive before the application reads: each read takes the next
+     one, in order, and the end of the body comes after the last. *)
+  let test_read_many_waiting_chunks () =
+    let t = create_and_handle_preface () in
+    let n = 100 in
+    let request = Request.create ~scheme:"http" `GET "/" in
+    let body = ref None in
+    let response_handler _response response_body = body := Some response_body in
+    let request_body =
+      Client_connection.request
+        t
+        request
+        ~flush_headers_immediately:true
+        ~error_handler:default_error_handler
+        ~response_handler
+    in
+    flush_request t;
+    Body.Writer.close request_body;
+    let _, lenv = flush_pending_writes t in
+    report_write_result t (`Ok lenv);
+    writer_yielded t;
+    let hpack_encoder = Hpack.Encoder.create 4096 in
+    read_response
+      t
+      hpack_encoder
+      ~flags:Flags.(default_flags |> set_end_header)
+      (Response.create `OK);
+    for i = 1 to n do
+      read_response_body
+        t
+        (Printf.sprintf "%03d" i)
+        ~flags:
+          (if i = n
+           then Flags.(default_flags |> set_end_stream)
+           else Flags.default_flags)
+    done;
+    let body = Option.get !body in
+    Alcotest.(check bool)
+      "closed, with chunks to read"
+      true
+      (Body.Reader.is_closed body);
+    let read = Buffer.create (3 * n)
+    and eof = ref false in
+    let rec next () =
+      Body.Reader.schedule_read
+        body
+        ~on_read:(fun buf ~off ~len ->
+          Buffer.add_string read (Bigstringaf.substring buf ~off ~len);
+          next ())
+        ~on_eof:(fun () -> eof := true)
+    in
+    next ();
+    Alcotest.(check string)
+      "the chunks, in order"
+      (String.concat "" (List.init n (fun i -> Printf.sprintf "%03d" (i + 1))))
+      (Buffer.contents read);
+    Alcotest.(check bool) "on_eof called" true !eof
+
   let suite =
     [ "initial reader state", `Quick, test_initial_reader_state
     ; "set up client connection", `Quick, test_set_up_connection
@@ -1648,6 +1706,9 @@ module Client_connection_tests = struct
     ; ( "schedule read when data is already available"
       , `Quick
       , test_schedule_read_with_data_available )
+    ; ( "chunks that wait before the first read"
+      , `Quick
+      , test_read_many_waiting_chunks )
     ]
 end
 

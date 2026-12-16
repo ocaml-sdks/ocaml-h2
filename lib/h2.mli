@@ -666,7 +666,9 @@ module Config : sig
     { read_buffer_size : int
       (** [read_buffer_size] specifies the size of the largest frame payload that
         the sender is willing to receive, in octets. Defaults to [16384] *)
-    ; request_body_buffer_size : int  (** Defaults to [4096] *)
+    ; request_body_buffer_size : int
+      (** Not used: request bodies are read where the frames put them.
+          Defaults to [4096] *)
     ; response_body_buffer_size : int  (** Defaults to [4096] *)
     ; enable_server_push : bool  (** Defaults to [true] *)
     ; max_concurrent_streams : int32

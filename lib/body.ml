@@ -33,8 +33,12 @@
  *---------------------------------------------------------------------------*)
 
 module Reader = struct
+  (* The chunks of the body that the application has not read yet, in a queue: a
+     read takes the first one, whatever the number of chunks that wait behind
+     it. *)
   type t =
-    { faraday : Faraday.t
+    { chunks : Bigstringaf.t Httpun_types.IOVec.t Queue.t
+    ; mutable closed : bool
     ; mutable read_scheduled : bool
     ; mutable on_eof : unit -> unit
     ; mutable on_read : Bigstringaf.t -> off:int -> len:int -> unit
@@ -45,8 +49,9 @@ module Reader = struct
   let default_on_eof = Sys.opaque_identity (fun () -> ())
   let default_on_read = Sys.opaque_identity (fun _ ~off:_ ~len:_ -> ())
 
-  let create buffer ~done_reading =
-    { faraday = Faraday.of_bigstring buffer
+  let create ~done_reading =
+    { chunks = Queue.create ()
+    ; closed = false
     ; read_scheduled = false
     ; on_eof = default_on_eof
     ; on_read = default_on_read
@@ -54,29 +59,33 @@ module Reader = struct
     }
 
   let create_empty () =
-    let t = create Bigstringaf.empty ~done_reading:default_done_reading in
-    Faraday.close t.faraday;
+    let t = create ~done_reading:default_done_reading in
+    t.closed <- true;
     t
 
   let empty = create_empty ()
-  let is_closed t = Faraday.is_closed t.faraday
-  let unsafe_faraday t = t.faraday
+  let is_closed t = t.closed
+
+  (* A chunk of the body, as it came: the application reads it in place. *)
+  let schedule_bigstring t ?(off = 0) ?len buffer =
+    let len =
+      match len with None -> Bigstringaf.length buffer - off | Some len -> len
+    in
+    if len > 0 then Queue.push { Httpun_types.IOVec.buffer; off; len } t.chunks
 
   let rec do_execute_read t on_eof on_read =
-    match Faraday.operation t.faraday with
-    | `Yield -> ()
-    | `Close ->
+    match Queue.take_opt t.chunks with
+    | None ->
+      if t.closed
+      then (
+        t.read_scheduled <- false;
+        t.on_eof <- default_on_eof;
+        t.on_read <- default_on_read;
+        on_eof ())
+    | Some { Httpun_types.IOVec.buffer; off; len } ->
       t.read_scheduled <- false;
       t.on_eof <- default_on_eof;
       t.on_read <- default_on_read;
-      on_eof ()
-    | `Writev [] -> assert false
-    | `Writev (iovec :: _) ->
-      t.read_scheduled <- false;
-      t.on_eof <- default_on_eof;
-      t.on_read <- default_on_read;
-      let { Httpun_types.IOVec.buffer; off; len } = iovec in
-      Faraday.shift t.faraday len;
       on_read buffer ~off ~len;
       (* Application is done reading, we can give flow control tokens back to
          the peer. *)
@@ -97,10 +106,10 @@ module Reader = struct
     do_execute_read t on_eof on_read
 
   let close t =
-    Faraday.close t.faraday;
+    t.closed <- true;
     execute_read t
 
-  let has_pending_output t = Faraday.has_pending_output t.faraday
+  let has_pending_output t = not (Queue.is_empty t.chunks)
 end
 
 module Writer = struct
