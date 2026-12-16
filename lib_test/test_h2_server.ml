@@ -615,6 +615,59 @@ module Server_connection_tests = struct
   let data_request_handler reqd =
     Reqd.respond_with_string reqd (Response.create `OK) "Some data"
 
+  (* The lengths of the DATA frames in [wire], read from the frame headers
+   * alone: a frame larger than SETTINGS_MAX_FRAME_SIZE would not parse. *)
+  let data_frame_lengths wire =
+    let rec go off acc =
+      if off + 9 > String.length wire
+      then List.rev acc
+      else
+        let len =
+          (Char.code wire.[off] lsl 16)
+          lor (Char.code wire.[off + 1] lsl 8)
+          lor Char.code wire.[off + 2]
+        in
+        let acc = if Char.code wire.[off + 3] = 0 then len :: acc else acc in
+        go (off + 9 + len) acc
+    in
+    go 0 []
+
+  let test_peer_max_frame_size () =
+    (* From RFC7540§4.2:
+     *   An endpoint MUST send an error code of FRAME_SIZE_ERROR if a frame
+     *   exceeds the size defined in SETTINGS_MAX_FRAME_SIZE [...].
+     *
+     * [read_buffer_size] is the largest frame that the server accepts. The
+     * largest frame it may send is the client's SETTINGS_MAX_FRAME_SIZE:
+     * 16,384 octets until the client says otherwise. *)
+    let config = { Config.default with read_buffer_size = 65536 } in
+    let largest settings =
+      let t =
+        create_and_handle_preface ?settings ~error_handler ~config (fun reqd ->
+          Reqd.respond_with_string
+            reqd
+            (Response.create `OK)
+            (String.make 40000 'x'))
+      in
+      read_request t (Request.create ~scheme:"http" `GET "/");
+      let rec written acc =
+        match next_write_operation t with
+        | `Write iovecs ->
+          Server_connection.report_write_result t (`Ok (IOVec.lengthv iovecs));
+          written (acc ^ Write_operation.iovecs_to_string iovecs)
+        | `Yield | `Close _ -> acc
+      in
+      List.fold_left max 0 (data_frame_lengths (written ""))
+    in
+    Alcotest.(check int)
+      "The client's SETTINGS don't set it"
+      16384
+      (largest None);
+    Alcotest.(check int)
+      "The client's SETTINGS set it"
+      32768
+      (largest (Some Settings.[ MaxFrameSize 32768 ]))
+
   let test_dependent_stream () =
     let t = create_and_handle_preface ~error_handler data_request_handler in
     let hpack_encoder = Hpack.Encoder.create 4096 in
@@ -1865,6 +1918,7 @@ module Server_connection_tests = struct
       , test_reading_request_body )
     ; "accepting multiple RST_STREAM frames", `Quick, test_rst_stream_frames
     ; "flow control", `Quick, test_flow_control
+    ; "the client's SETTINGS_MAX_FRAME_SIZE", `Quick, test_peer_max_frame_size
     ; ( "flow control -- can send empty data frame"
       , `Quick
       , test_flow_control_can_send_empty_data_frame )

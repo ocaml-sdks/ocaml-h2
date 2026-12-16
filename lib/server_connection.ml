@@ -1142,10 +1142,13 @@ let write_connection_preface t =
   let settings = Settings.settings_for_the_connection t.settings in
   (* XXX(anmonteiro): same as in the client. Revert
    * [t.settings.initial_window_size] to the spec-default value until we
-   * receive a setting for it. *)
+   * receive a setting for it. The same for [t.settings.max_frame_size], the
+   * largest frame that the server may send, whatever the largest frame that
+   * it accepts ([read_buffer_size]). *)
   t.settings <-
     { t.settings with
       initial_window_size = Settings.default.initial_window_size
+    ; max_frame_size = Settings.default.max_frame_size
     };
   (* Now send the connection preface, including our settings for the
    * connection.

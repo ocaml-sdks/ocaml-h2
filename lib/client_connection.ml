@@ -1655,9 +1655,17 @@ let create ?(config = Config.default) ?push_handler ~error_handler () =
    * of the code we (should) refer to it through
    * [t.config.initial_window_size]. This should probably be cleaned up in the
    * future. *)
+  (* The same for the largest frame that the client may send: until the
+   * server's SETTINGS say otherwise, it is the spec-default, whatever the
+   * largest frame that the client accepts ([read_buffer_size]).
+   *
+   * From RFC7540§4.2:
+   *   An endpoint MUST send an error code of FRAME_SIZE_ERROR if a frame
+   *   exceeds the size defined in SETTINGS_MAX_FRAME_SIZE [...]. *)
   t.settings <-
     { t.settings with
       initial_window_size = Settings.default.initial_window_size
+    ; max_frame_size = Settings.default.max_frame_size
     };
   (* Send the client connection preface *)
   Writer.write_connection_preface t.writer settings;

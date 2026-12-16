@@ -2336,6 +2336,49 @@ module Client_connection_tests = struct
       (String.concat "" data_frames);
     report_write_result t (`Ok lenv)
 
+  (* The sizes of the DATA frames of a 40000-byte request body. *)
+  let request_body_frame_sizes ?settings config =
+    let t = create_and_handle_preface ?settings ~config () in
+    let request_body =
+      Client_connection.request
+        t
+        (Request.create ~scheme:"http" `POST "/")
+        ~flush_headers_immediately:true
+        ~error_handler:default_error_handler
+        ~response_handler:(fun _ _ -> ())
+    in
+    flush_request t;
+    Body.Writer.write_string request_body (String.make 40000 'x');
+    Body.Writer.close request_body;
+    let frames, lenv = flush_pending_writes t in
+    report_write_result t (`Ok lenv);
+    List.filter_map
+      (fun Frame.{ frame_payload; _ } ->
+         match frame_payload with Frame.Data bs -> Some (Bigstringaf.length bs) | _ -> None)
+      frames
+
+  let test_peer_max_frame_size () =
+    (* From RFC7540§4.2:
+     *   An endpoint MUST send an error code of FRAME_SIZE_ERROR if a frame
+     *   exceeds the size defined in SETTINGS_MAX_FRAME_SIZE [...].
+     *
+     * [read_buffer_size] is the largest frame that the client accepts. The
+     * largest frame it may send is the server's SETTINGS_MAX_FRAME_SIZE:
+     * 16,384 octets until the server says otherwise. *)
+    let config = { Config.default with read_buffer_size = 65536 } in
+    let largest sizes = List.fold_left max 0 sizes in
+    Alcotest.(check int)
+      "The server's SETTINGS don't set it"
+      16384
+      (largest (request_body_frame_sizes config));
+    Alcotest.(check int)
+      "The server's SETTINGS set it"
+      32768
+      (largest
+         (request_body_frame_sizes
+            ~settings:Settings.[ MaxFrameSize 32768 ]
+            config))
+
   let test_header_buffer_sharing () =
     let t = create_and_handle_preface () in
     let request1 =
@@ -3795,6 +3838,7 @@ module Client_connection_tests = struct
     ; ( "fragmented request body chunking"
       , `Quick
       , test_fragmented_request_body_chunking )
+    ; "the server's SETTINGS_MAX_FRAME_SIZE", `Quick, test_peer_max_frame_size
     ; ( "don't flush headers immediately"
       , `Quick
       , test_dont_flush_headers_immediately )
