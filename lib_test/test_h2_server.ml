@@ -1312,6 +1312,7 @@ module Server_connection_tests = struct
         true
         (Body.Writer.is_closed body);
       Body.Writer.write_string body "dropped";
+      Reqd.schedule_trailers reqd (Headers.of_list [ "grpc-status", "0" ]);
       Body.Writer.close body)
     else Reqd.respond_with_string reqd (Response.create `OK) "dropped";
     writer_yields t

@@ -191,7 +191,12 @@ let send_fixed_response (t : t) s response data =
 let schedule_trailers (t : t) new_trailers =
   match t.state with
   | Idle | Active (Open (WaitingForPeer | PartialHeaders _), _) -> assert false
-  | Closed _ -> failwith "h2.Reqd.schedule_trailers: stream already closed"
+  | Closed { reason = ResetByUs _ | ResetByThem _; _ } ->
+    (* As the response body is when the stream resets, the trailers are
+     * dropped: the handler cannot tell that the stream is gone. *)
+    ()
+  | Closed { reason = Finished; _ } ->
+    failwith "h2.Reqd.schedule_trailers: stream already closed"
   | Reserved _ -> failwith "h2.Reqd.schedule_trailers: response not started"
   | Active ((Open (FullHeaders | ActiveMessage _) | HalfClosed _), stream) ->
     (match stream.response_state with

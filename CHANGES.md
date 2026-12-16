@@ -8,7 +8,9 @@ Unreleased
   request handler cannot see coming, is dropped; it hit `assert false` in
   `Reqd`. `Reqd.respond_with_streaming` then gives a closed body.
   `Reqd.push` on a closed stream gives `` Error `Stream_cant_push ``, and
-  `Reqd.response_exn` raises `Failure`, where both hit `assert false`
+  `Reqd.response_exn` raises `Failure`, where both hit `assert false`.
+  `Reqd.schedule_trailers` drops the trailers of a reset stream, where it
+  raised `Failure`
 - h2 (client): after the server's GOAWAY, once no stream is left, the
   frames that follow are not read, whether they came in the same read as
   the GOAWAY frame or later, and the end of the connection is no error. A

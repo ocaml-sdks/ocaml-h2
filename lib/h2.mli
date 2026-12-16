@@ -514,7 +514,8 @@ module Reqd : sig
   (** [schedule_trailers reqd trailers] schedules a list of trailers to be sent
       before the stream is closed, concluding the HTTP message. Should only be
       used after {!respond_with_streaming}. Raises [Failure] if trailers have
-      already been scheduled. See
+      already been scheduled. On a stream that was reset, they are dropped,
+      as the response body is. See
       {{:https://tools.ietf.org/html/rfc7540#section-8.1} RFC7540§8.1} for more
       information *)
 
