@@ -1,3 +1,10 @@
+Unreleased
+--------------
+
+- h2: setting values from 2^31 up are read as unsigned. They were negative:
+  a HEADER_TABLE_SIZE of 0xffffffff made `read` raise `Invalid_argument`
+  from the HPACK encoder, in the client and the server
+
 0.13.0 2024-09-04
 --------------
 

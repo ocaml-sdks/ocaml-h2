@@ -185,6 +185,16 @@ let settings_for_the_connection settings =
   in
   settings_list
 
+(* From RFC9113§6.5.1:
+ *   The payload of a SETTINGS frame consists of zero or more settings, each
+ *   consisting of an unsigned 16-bit setting identifier and an unsigned
+ *   32-bit value.
+ *
+ * Read as a signed integer, a value from 2^31 up was negative. Where an
+ * OCaml int has fewer than 33 bits, such a value becomes [max_int]. *)
+let unsigned_value v =
+  match Int32.unsigned_to_int v with Some n -> n | None -> max_int
+
 let parse_settings_payload num_settings =
   let open Angstrom in
   let rec parse_inner acc remaining =
@@ -197,12 +207,12 @@ let parse_settings_payload num_settings =
       lift2
         (fun k (v : int32) ->
            match k with
-           | 0x1 -> HeaderTableSize (Int32.to_int v) :: acc
-           | 0x2 -> EnablePush (Int32.to_int v) :: acc
+           | 0x1 -> HeaderTableSize (unsigned_value v) :: acc
+           | 0x2 -> EnablePush (unsigned_value v) :: acc
            | 0x3 -> MaxConcurrentStreams v :: acc
            | 0x4 -> InitialWindowSize v :: acc
-           | 0x5 -> MaxFrameSize (Int32.to_int v) :: acc
-           | 0x6 -> MaxHeaderListSize (Int32.to_int v) :: acc
+           | 0x5 -> MaxFrameSize (unsigned_value v) :: acc
+           | 0x6 -> MaxHeaderListSize (unsigned_value v) :: acc
            | _ ->
              (* Note: This ignores unknown settings.
               *
