@@ -36,10 +36,18 @@
  * responses, which are collectively referred to in the HTTP 1.1 specifications
  * as 'messages'. *)
 
+(* From RFC9110§8.6:
+ *   Content-Length = 1*DIGIT
+ *
+ * Int64.of_string also takes signs, underscores and 0x, 0o, 0b prefixes. *)
 let content_length_of_string s =
-  match Int64.of_string s with
-  | len when Int64.compare len 0L >= 0 -> `Fixed len
-  | _ | (exception _) -> `Error `Bad_request
+  let is_digit c = c >= '0' && c <= '9' in
+  if s = "" || not (String.for_all is_digit s)
+  then `Error `Bad_request
+  else
+    match Int64.of_string s with
+    | len when Int64.compare len 0L >= 0 -> `Fixed len
+    | _ | (exception _) -> `Error `Bad_request
 
 let body_length headers =
   match Headers.get_multi headers "content-length" with
@@ -50,4 +58,12 @@ let body_length headers =
      * exactly equal. *)
     if List.for_all (String.equal hd) tl
     then content_length_of_string hd
-    else `Unknown
+    else
+      (* From RFC9110§8.6:
+       *   [...] a recipient [...] MUST either reject the message as invalid
+       *   or replace the duplicated field values with a single valid
+       *   Content-Length field containing that decimal value [...].
+       *
+       * The values differ: the length is not known, and the message is
+       * invalid. *)
+      `Error `Bad_request

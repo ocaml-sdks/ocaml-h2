@@ -281,9 +281,8 @@ let handle_response_headers t stream ~end_stream active_request headers =
   match Headers.get_multi_pseudo headers "status" with
   | [ status ] ->
     let response = Response.create ~headers (Status.of_string status) in
-    (* Note: we don't need to check for `end_stream` flag + a non-zero body
-     * length, as the spec allows for non-zero content-length headers and no
-     * DATA frames.
+    (* Note: a response that ends the stream with a non-zero content-length
+     * is malformed, but for those that are defined to have no payload.
      *
      * From RFC7540§8.1.2.6:
      *   A response that is defined to have no payload, as described in
@@ -296,37 +295,68 @@ let handle_response_headers t stream ~end_stream active_request headers =
         respd
         (`Invalid_response_body_length response)
         ProtocolError
-    | `Fixed _ | `Unknown ->
-      let response_body =
+    | (`Fixed _ | `Unknown) as length ->
+      let expected_body_length =
+        match length with
+        | `Fixed len
+          when not
+                 (active_request.Respd.request.meth = `HEAD
+                 || Status.to_code response.status = 204
+                 || Status.to_code response.status = 304) ->
+          Some len
+        | `Fixed _ | `Unknown -> None
+      in
+      if
+        end_stream
+        && Option.fold
+             ~none:false
+             ~some:(fun len -> len > 0L)
+             expected_body_length
+      then
+        (* From RFC9113§8.1.1:
+         *   A request or response is also malformed if the value of a
+         *   content-length header field does not equal the sum of the DATA
+         *   frame payload lengths that form the content, unless the message
+         *   is defined as having no content. *)
+        set_error_and_handle
+          t
+          respd
+          (`Invalid_response_body_length response)
+          ProtocolError
+      else
+        let response_body =
+          if end_stream
+          then Body.Reader.empty
+          else
+            Body.Reader.create
+              (Bigstringaf.create t.config.response_body_buffer_size)
+              ~done_reading:(fun len ->
+                let len = Int32.of_int len in
+                send_window_update t t.streams len;
+                send_window_update t stream len)
+        in
+        let new_response_state =
+          Respd.create_active_response
+            ?expected_body_length
+            response
+            response_body
+        in
+        respd.state <-
+          Active
+            ( (if Stream.is_open respd
+               then Open new_response_state
+               else HalfClosed new_response_state)
+            , active_request );
+        active_request.response_handler response response_body;
         if end_stream
-        then Body.Reader.empty
-        else
-          Body.Reader.create
-            (Bigstringaf.create t.config.response_body_buffer_size)
-            ~done_reading:(fun len ->
-              let len = Int32.of_int len in
-              send_window_update t t.streams len;
-              send_window_update t stream len)
-      in
-      let new_response_state =
-        Respd.create_active_response response response_body
-      in
-      respd.state <-
-        Active
-          ( (if Stream.is_open respd
-             then Open new_response_state
-             else HalfClosed new_response_state)
-          , active_request );
-      active_request.response_handler response response_body;
-      if end_stream
-      then (
-        (* Deliver EOF to the response body, as the handler might be waiting
-         * on it to act. *)
-        Body.Reader.close response_body;
-        (* From RFC7540§5.1:
-         *   [...] an endpoint receiving an END_STREAM flag causes the stream
-         *   state to become "half-closed (remote)". *)
-        Respd.close_stream respd))
+        then (
+          (* Deliver EOF to the response body, as the handler might be waiting
+           * on it to act. *)
+          Body.Reader.close response_body;
+          (* From RFC7540§5.1:
+           *   [...] an endpoint receiving an END_STREAM flag causes the stream
+           *   state to become "half-closed (remote)". *)
+          Respd.close_stream respd))
   | _ ->
     (* From RFC7540§8.1.2.4:
      *   For HTTP/2 responses, a single :status pseudo-header field is defined
@@ -413,6 +443,21 @@ let handle_headers_block
         (* `handle_headers` will take care of transitioning the stream state *)
         let end_stream = partial_headers.end_stream in
         handle_headers t ~end_stream stream headers
+      else if
+        match respd.state with
+        | Active
+            ( ( Open (ActiveMessage response_info)
+              | HalfClosed (ActiveMessage response_info) )
+            , _ ) ->
+          Respd.body_shorter_than_its_length response_info
+        | _ -> false
+      then
+        (* The trailers end the stream: fewer bytes than the server declared. *)
+        set_error_and_handle
+          t
+          respd
+          (`Malformed_response "the body is shorter than its content-length")
+          ProtocolError
       else if Headers.trailers_valid headers
       then (
         Respd.deliver_trailer_headers respd headers;
@@ -621,6 +666,16 @@ let process_data_frame t { Frame.frame_header; _ } bstr =
            *   A request or response is also malformed if the value of a
            *   content-length header field does not equal the sum of the
            *   DATA frame payload lengths that form the body. *)
+          set_error_and_handle
+            t
+            descriptor
+            (`Invalid_response_body_length response)
+            ProtocolError
+        | _
+          when Flags.test_end_stream flags
+               && Respd.body_shorter_than_its_length response_info ->
+          send_window_update t t.streams payload_len32;
+          (* Fewer bytes than the server declared, and no more to come. *)
           set_error_and_handle
             t
             descriptor

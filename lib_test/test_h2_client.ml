@@ -984,31 +984,97 @@ module Client_connection_tests = struct
         !response_handler_called
     | Error msg -> Alcotest.fail msg
 
-  let test_nonzero_content_length_no_data_frames () =
-    let t = create_and_handle_preface () in
-    let request = Request.create ~scheme:"http" `GET "/" in
-    let handler_called = ref false in
-    let response_handler _response _response_body = handler_called := true in
-    let request_body =
-      Client_connection.request
-        t
-        request
-        ~flush_headers_immediately:true
-        ~error_handler:default_error_handler
-        ~response_handler
+  (* A response whose content-length is not the length of its body is malformed,
+     but for those defined to have no content: the response to a HEAD request,
+     204 and 304 (RFC9113§8.1.1). [body] is the DATA frame that ends the stream,
+     if any. *)
+  let test_content_length () =
+    let response_with ?(meth = `GET) ?(status = `OK) ?body headers =
+      let t = create_and_handle_preface () in
+      let request = Request.create ~scheme:"http" meth "/" in
+      let handler_called = ref false in
+      let error = ref None in
+      let response_handler _response response_body =
+        handler_called := true;
+        let rec read () =
+          Body.Reader.schedule_read
+            response_body
+            ~on_eof:ignore
+            ~on_read:(fun _ ~off:_ ~len:_ -> read ())
+        in
+        read ()
+      in
+      let request_body =
+        Client_connection.request
+          t
+          request
+          ~flush_headers_immediately:true
+          ~error_handler:(fun e -> error := Some e)
+          ~response_handler
+      in
+      flush_request t;
+      Body.Writer.close request_body;
+      let _, lenv = flush_pending_writes t in
+      report_write_result t (`Ok lenv);
+      let hpack_encoder = Hpack.Encoder.create 4096 in
+      let response =
+        Response.create ~headers:(Headers.of_list headers) status
+      in
+      (match body with
+      | None -> read_response t hpack_encoder response
+      | Some body ->
+        read_response
+          t
+          hpack_encoder
+          ~flags:Flags.(default_flags |> set_end_header)
+          response;
+        read_response_body t body);
+      match !error with
+      | Some (`Invalid_response_body_length _) -> "invalid length"
+      | Some _ -> "another error"
+      | None -> if !handler_called then "accepted" else "nothing"
     in
-    flush_request t;
-    Body.Writer.close request_body;
-    let _, lenv = flush_pending_writes t in
-    report_write_result t (`Ok lenv);
-    let hpack_encoder = Hpack.Encoder.create 4096 in
-    read_response
-      t
-      hpack_encoder
-      (Response.create
-         ~headers:Headers.(of_list [ "content-length", "1234" ])
-         `OK);
-    Alcotest.(check bool) "Response handler called" true !handler_called
+    List.iter
+      (fun (what, result, expected) ->
+         Alcotest.(check string) what expected result)
+      [ ( "GET, no DATA, content-length: 1234"
+        , response_with [ "content-length", "1234" ]
+        , "invalid length" )
+      ; ( "HEAD, no DATA, content-length: 1234"
+        , response_with ~meth:`HEAD [ "content-length", "1234" ]
+        , "accepted" )
+      ; ( "304, no DATA, content-length: 1234"
+        , response_with ~status:`Not_modified [ "content-length", "1234" ]
+        , "accepted" )
+      ; ( "204, no DATA, content-length: 1234"
+        , response_with ~status:`No_content [ "content-length", "1234" ]
+        , "accepted" )
+      ; ( "GET, no DATA, content-length: 0"
+        , response_with [ "content-length", "0" ]
+        , "accepted" )
+      ; ( "GET, 2 bytes, content-length: 5"
+        , response_with ~body:"ok" [ "content-length", "5" ]
+        , "invalid length" )
+      ; ( "GET, 2 bytes, content-length: 2"
+        , response_with ~body:"ok" [ "content-length", "2" ]
+        , "accepted" )
+      ; ( "content-length: 0x2"
+        , response_with ~body:"ok" [ "content-length", "0x2" ]
+        , "invalid length" )
+      ; ( "content-length: +2"
+        , response_with ~body:"ok" [ "content-length", "+2" ]
+        , "invalid length" )
+      ; ( "two content-lengths that differ"
+        , response_with
+            ~body:"ok"
+            [ "content-length", "2"; "content-length", "3" ]
+        , "invalid length" )
+      ; ( "two content-lengths that are the same"
+        , response_with
+            ~body:"ok"
+            [ "content-length", "2"; "content-length", "2" ]
+        , "accepted" )
+      ]
 
   let test_unexpected_eof () =
     let t = create_and_handle_preface () in
@@ -1617,9 +1683,7 @@ module Client_connection_tests = struct
       , `Quick
       , test_error_handler_double_rst_stream_no_error )
     ; "starting an h2c connection", `Quick, test_h2c
-    ; ( "non-zero `content-length` and no DATA frames"
-      , `Quick
-      , test_nonzero_content_length_no_data_frames )
+    ; "content-length", `Quick, test_content_length
     ; "premature remote close with pending bytes", `Quick, test_unexpected_eof
     ; ( "request, server sends RST_STREAM with NO_ERROR"
       , `Quick
