@@ -1756,7 +1756,15 @@ module Client_connection_tests = struct
       (Error_code.RefusedStream, "stream not processed before GOAWAY")
 
   let test_goaway_no_error () =
-    let t = create_and_handle_preface () in
+    (* Windows small enough that the bytes read reach the threshold of the
+     * WINDOW_UPDATE frames, half of each window. *)
+    let config =
+      { Config.default with
+        initial_window_size = 16l
+      ; initial_connection_window_size = Some 16l
+      }
+    in
+    let t = create_and_handle_preface ~config () in
     let errors1 = ref []
     and errors3 = ref [] in
     let body1, responses1 = post t errors1 in
@@ -2128,7 +2136,15 @@ module Client_connection_tests = struct
       !body_eof_called
 
   let test_flow_control () =
-    let t = create_and_handle_preface () in
+    (* Windows small enough that the bytes read reach the threshold of the
+     * WINDOW_UPDATE frames, half of each window. *)
+    let config =
+      { Config.default with
+        initial_window_size = 6l
+      ; initial_connection_window_size = Some 6l
+      }
+    in
+    let t = create_and_handle_preface ~config () in
     let request = Request.create ~scheme:"http" `GET "/" in
     let body_read_called = ref false in
     let response_handler _response response_body =
@@ -2682,7 +2698,12 @@ module Client_connection_tests = struct
   (* The response body is reset after some of it arrived: reading it gives
    * the bytes back to the connection's window, not to the stream's. *)
   let test_read_after_reset () =
-    let t = create_and_handle_preface () in
+    (* A connection window small enough that the bytes read reach the
+     * threshold of its WINDOW_UPDATE frames, half the window. *)
+    let config =
+      { Config.default with initial_connection_window_size = Some 4l }
+    in
+    let t = create_and_handle_preface ~config () in
     let request = Request.create ~scheme:"http" `GET "/" in
     let errors = ref [] in
     let response_body = ref None in
@@ -3055,7 +3076,15 @@ module Client_connection_tests = struct
     check_stream_3_after_discarded_frames t hpack_encoder responses
 
   let test_cancel_request_scheduled_read () =
-    let t = create_and_handle_preface () in
+    (* Windows small enough that the bytes read reach the threshold of the
+     * WINDOW_UPDATE frames, half of each window. *)
+    let config =
+      { Config.default with
+        initial_window_size = 8l
+      ; initial_connection_window_size = Some 8l
+      }
+    in
+    let t = create_and_handle_preface ~config () in
     let body1, _body3, responses = two_requests t in
     let hpack_encoder = Hpack.Encoder.create 4096 in
     read_response
@@ -3173,7 +3202,12 @@ module Client_connection_tests = struct
     writer_yielded t
 
   let test_cancel_request_in_read_callback () =
-    let t = create_and_handle_preface () in
+    (* A connection window small enough that the bytes read reach the
+     * threshold of its WINDOW_UPDATE frames, half the window. *)
+    let config =
+      { Config.default with initial_connection_window_size = Some 16l }
+    in
+    let t = create_and_handle_preface ~config () in
     let request = Request.create ~scheme:"http" `POST "/" in
     let body = ref None in
     let reads = ref [] in
@@ -3474,13 +3508,15 @@ module Client_connection_tests = struct
       "One byte over stream 1's window"
       [ window_update_frame 1; rst_stream_frame FlowControlError ]
       (all_written_frames t);
-    (* Reading stream 3's body credits both windows. *)
+    (* Reading stream 3's body credits its window, once half of it is read.
+     * The connection's credit is held back until it reaches half the
+     * connection's window, 131070 bytes. *)
     let received, _ = read_whole_body body3 in
     Alcotest.(check int) "Stream 3's bytes" 65535 received;
     let frames = all_written_frames t in
     Alcotest.(check (pair int int))
       "Credited"
-      (65535, 65535)
+      (0, 65535)
       (credited frames 0l, credited frames 3l)
 
   let test_connection_window_equal_to_streams () =
@@ -3499,6 +3535,48 @@ module Client_connection_tests = struct
       [ window_update_frame 16384
       ; rst_stream_frame ~stream_id:3l FlowControlError
       ]
+      (all_written_frames t)
+
+  let test_window_updates_held_back () =
+    (* A WINDOW_UPDATE frame waits until half the window is read, rather than
+     * two frames for each chunk that the application reads. *)
+    let config =
+      { Config.default with
+        initial_window_size = 65536l
+      ; initial_connection_window_size = Some 131072l
+      }
+    in
+    let t, _body1, body3 = two_unread_responses config in
+    ignore (read_whole_body body3 : int * bool);
+    let check what expected =
+      read_frames t [ data_frame_of_length ~stream_id:3l 16384 ];
+      Alcotest.(check (list string)) what expected (all_written_frames t)
+    in
+    check "16 KiB read" [];
+    check
+      "32 KiB read, half the stream's window"
+      [ window_update_frame ~stream_id:3l 32768 ];
+    check "48 KiB read" [];
+    check
+      "64 KiB read, half the connection's window"
+      [ window_update_frame 65536; window_update_frame ~stream_id:3l 32768 ]
+
+  let test_window_updates_small_connection_window () =
+    (* A connection window smaller than the streams': the connection's credit
+     * goes back once half of its own window is read. Held back until half
+     * the stream's window, it would leave the server no room to send. *)
+    let config =
+      { Config.default with
+        initial_window_size = 4194304l
+      ; initial_connection_window_size = Some 65536l
+      }
+    in
+    let t, _body1, body3 = two_unread_responses config in
+    ignore (read_whole_body body3 : int * bool);
+    read_frames t (data_frames ~stream_id:3l 32768);
+    Alcotest.(check (list string))
+      "Half the connection's window read"
+      [ window_update_frame 32768 ]
       (all_written_frames t)
 
   let test_largest_connection_window_late_frames () =
@@ -3785,6 +3863,10 @@ module Client_connection_tests = struct
     ; ( "connection window: WINDOW_UPDATE at start"
       , `Quick
       , test_connection_window_at_start )
+    ; "WINDOW_UPDATE held back", `Quick, test_window_updates_held_back
+    ; ( "WINDOW_UPDATE, connection window smaller than the streams'"
+      , `Quick
+      , test_window_updates_small_connection_window )
     ; ( "connection window larger than the streams'"
       , `Quick
       , test_connection_window_larger_than_streams )

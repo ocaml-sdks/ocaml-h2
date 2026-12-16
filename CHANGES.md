@@ -1,6 +1,12 @@
 Unreleased
 --------------
 
+- h2 (client): hold back the credit for the bytes read until it reaches half
+  the window, up to 1 MiB, and send it in one WINDOW_UPDATE frame, where
+  each read sent two, one for the connection and one for the stream. The
+  connection's threshold comes from its own window, so that a connection
+  window smaller than the streams' still gets its credit in time. A closed
+  stream gets no more WINDOW_UPDATE frames
 - h2: `Body.Reader` keeps the chunks not read yet in a queue, where it used
   a Faraday: a read took the list of all the chunks waiting, then used the
   first. With a large stream window, many chunks wait, and each read cost

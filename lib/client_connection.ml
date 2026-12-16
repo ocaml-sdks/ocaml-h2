@@ -78,6 +78,9 @@ type t =
   ; mutable go_away_last_stream_id : Stream_identifier.t option
   ; mutable unacked_settings : int
   ; pending_pings : ((unit, [ `EOF ]) result -> unit) Queue.t
+    (* The bytes read by the application that are not yet given back to the
+     * connection's flow-control window. See {!give_back}. *)
+  ; mutable connection_credit : int32
   ; error_handler : error -> unit
   ; push_handler : Request.t -> (response_handler, unit) result
     (* From RFC7540§4.3:
@@ -231,6 +234,27 @@ let send_window_update : type a.
     loop n;
     Writer.wakeup t.writer)
 
+(* The credit kept back before a WINDOW_UPDATE for a window of [window]
+ * bytes: half of it, up to 1 MiB. A WINDOW_UPDATE for each chunk read costs
+ * two frames per chunk; held back up to half the window, the credit still
+ * leaves the server half the window to send in. For the connection, [window]
+ * is the configured size, even when it is below HTTP/2's initial window, which
+ * the connection's window keeps: a smaller threshold only sends sooner. *)
+let update_threshold window =
+  max 1l (min 0x100000l (Int32.shift_right_logical window 1))
+
+(* [give_back t pending node ~window len] adds [len] bytes, read by the
+ * application, to the credit [pending] held for [node], and sends it in a
+ * WINDOW_UPDATE once it reaches the threshold for a window of [window] bytes.
+ * Returns the credit still held. *)
+let give_back t pending node ~window len =
+  let pending = Int32.add pending len in
+  if Int32.compare pending (update_threshold window) >= 0
+  then (
+    send_window_update t node pending;
+    0l)
+  else pending
+
 let handle_push_promise_headers t respd headers =
   (* From RFC7540§8.2.2:
    *   The header fields in PUSH_PROMISE and any subsequent CONTINUATION frames
@@ -368,16 +392,33 @@ let handle_response_headers t stream ~end_stream active_request headers =
           if end_stream
           then Body.Reader.empty
           else
+            let stream_credit = ref 0l in
             Body.Reader.create ~done_reading:(fun len ->
               let len = Int32.of_int len in
-              send_window_update t t.streams len;
+              t.connection_credit <-
+                give_back
+                  t
+                  t.connection_credit
+                  t.streams
+                  ~window:(Config.connection_window_size t.config)
+                  len;
               match respd.state with
-              | Closed { reason = ResetByUs _ | ResetByThem _; _ } ->
-                (* From RFC7540§5.1:
+              | Closed _ ->
+                (* No DATA frame can come on a closed stream: its window no
+                 * longer matters.
+                 *
+                 * From RFC7540§5.1:
                  *   closed: [...] An endpoint MUST NOT send frames other than
                  *   PRIORITY on a closed stream. *)
                 ()
-              | _ -> send_window_update t stream len)
+              | _ ->
+                stream_credit :=
+                  give_back
+                    t
+                    !stream_credit
+                    stream
+                    ~window:t.config.initial_window_size
+                    len)
         in
         let new_response_state =
           Respd.create_active_response
@@ -1579,6 +1620,7 @@ let create ?(config = Config.default) ?push_handler ~error_handler () =
       ; go_away_last_stream_id = None
       ; unacked_settings = 0
       ; pending_pings = Queue.create ()
+      ; connection_credit = 0l
       ; error_handler
       ; push_handler
       ; reader =
