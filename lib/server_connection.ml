@@ -308,20 +308,18 @@ let handle_headers t ~end_stream stream active_stream headers =
           if end_stream
           then Body.Reader.empty
           else
-            Body.Reader.create
-              (Bigstringaf.create t.config.request_body_buffer_size)
-              ~done_reading:(fun len ->
-                let len = Int32.of_int len in
-                (* From RFC7540§6.9.1:
-                 *   The receiver of a frame sends a WINDOW_UPDATE frame as it
-                 *   consumes data and frees up space in flow-control windows.
-                 *   Separate WINDOW_UPDATE frames are sent for the stream- and
-                 *   connection-level flow-control windows. *)
-                match reqd.state with
-                | Active _ ->
-                  send_window_update t t.streams len;
-                  send_window_update t stream len
-                | Idle | Reserved _ | Closed _ -> ())
+            Body.Reader.create ~done_reading:(fun len ->
+              let len = Int32.of_int len in
+              (* From RFC7540§6.9.1:
+               *   The receiver of a frame sends a WINDOW_UPDATE frame as it
+               *   consumes data and frees up space in flow-control windows.
+               *   Separate WINDOW_UPDATE frames are sent for the stream- and
+               *   connection-level flow-control windows. *)
+              match reqd.state with
+              | Active _ ->
+                send_window_update t t.streams len;
+                send_window_update t stream len
+              | Idle | Reserved _ | Closed _ -> ())
         in
         let request_info = Reqd.create_active_request request request_body in
         if end_stream
@@ -695,10 +693,9 @@ let process_data_frame t { Frame.frame_header; _ } bstr =
              * Note: we send these WINDOW_UPDATE frames once the body bytes
              * have been surfaced to the application. This is done in the
              * record field `done_reading` of `Body.t`. *)
-            let faraday = Body.Reader.unsafe_faraday request_body in
-            if not (Faraday.is_closed faraday)
+            if not (Body.Reader.is_closed request_body)
             then (
-              Faraday.schedule_bigstring faraday bstr;
+              Body.Reader.schedule_bigstring request_body bstr;
               if end_stream then Body.Reader.close request_body);
             Reqd.flush_request_body descriptor)
       | Idle ->
@@ -1297,12 +1294,11 @@ let handle_h2c_request t headers request_body_iovecs =
     reqd.state <- Active (HalfClosed request_info, active_stream);
     if not end_stream
     then
-      let faraday = Body.Reader.unsafe_faraday request_body in
-      if not (Faraday.is_closed faraday)
+      if not (Body.Reader.is_closed request_body)
       then (
         List.iter
           (fun { Httpun_types.IOVec.buffer; off; len } ->
-             Faraday.schedule_bigstring faraday ~off ~len buffer)
+             Body.Reader.schedule_bigstring request_body ~off ~len buffer)
           request_body_iovecs;
         (* Close the request body, we're not expecting more input. *)
         Body.Reader.close request_body)

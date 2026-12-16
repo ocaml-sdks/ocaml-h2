@@ -1,6 +1,11 @@
 Unreleased
 --------------
 
+- h2: `Body.Reader` keeps the chunks not read yet in a queue, where it used
+  a Faraday: a read took the list of all the chunks waiting, then used the
+  first. With a large stream window, many chunks wait, and each read cost
+  in proportion to their number. Readers no longer allocate a buffer that
+  they did not use either: `Config.request_body_buffer_size` is not used
 - h2 (client): drop interim (1xx) responses, such as 100 Continue or 103
   Early Hints, and wait for the final response, instead of taking the first
   for the response and rejecting the final one as trailers. An interim

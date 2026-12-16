@@ -332,18 +332,16 @@ let handle_response_headers t stream ~end_stream active_request headers =
         if end_stream
         then Body.Reader.empty
         else
-          Body.Reader.create
-            (Bigstringaf.create t.config.response_body_buffer_size)
-            ~done_reading:(fun len ->
-              let len = Int32.of_int len in
-              send_window_update t t.streams len;
-              match respd.state with
-              | Closed { reason = ResetByUs _ | ResetByThem _; _ } ->
-                (* From RFC7540§5.1:
-                 *   closed: [...] An endpoint MUST NOT send frames other than
-                 *   PRIORITY on a closed stream. *)
-                ()
-              | _ -> send_window_update t stream len)
+          Body.Reader.create ~done_reading:(fun len ->
+            let len = Int32.of_int len in
+            send_window_update t t.streams len;
+            match respd.state with
+            | Closed { reason = ResetByUs _ | ResetByThem _; _ } ->
+              (* From RFC7540§5.1:
+               *   closed: [...] An endpoint MUST NOT send frames other than
+               *   PRIORITY on a closed stream. *)
+              ()
+            | _ -> send_window_update t stream len)
       in
       let new_response_state =
         Respd.create_active_response response response_body
@@ -787,10 +785,9 @@ let process_data_frame t { Frame.frame_header; _ } bstr =
            * Note: we send these WINDOW_UPDATE frames once the body bytes
            * have been surfaced to the application. This is done in the
            * record field `done_reading` of `Body.t`. *)
-          let faraday = Body.Reader.unsafe_faraday response_body in
-          if not (Faraday.is_closed faraday)
+          if not (Body.Reader.is_closed response_body)
           then (
-            Faraday.schedule_bigstring faraday bstr;
+            Body.Reader.schedule_bigstring response_body bstr;
             if end_stream then Body.Reader.close response_body);
           Respd.flush_response_body descriptor;
           if end_stream
