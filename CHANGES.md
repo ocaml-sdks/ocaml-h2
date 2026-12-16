@@ -99,6 +99,15 @@ Unreleased
 - h2 (server): an h2c upgrade drops the connection-specific headers of the
   HTTP/1.1 request and those that its `Connection` header names, such as
   `HTTP2-Settings`, where it only dropped `Connection`
+- h2: a content-length must be made of digits (RFC 9110 §8.6), where
+  `0x10`, `+5` or `1_0` were read as numbers; several content-length
+  headers with different values make the message invalid, where its
+  length was taken as unknown
+- h2 (client): a response whose body is shorter than its content-length
+  is malformed (RFC 9113 §8.1.1), whether the stream ends with its
+  HEADERS, a DATA frame or trailers, except for the responses that have
+  no content: to a HEAD request, 204 and 304. Only longer bodies were
+  rejected
 
 0.13.0 2024-09-04
 --------------

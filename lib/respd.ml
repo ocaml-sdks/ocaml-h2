@@ -50,6 +50,9 @@ type response_info =
   { response : Response.t
   ; response_body : Body.Reader.t
   ; mutable response_body_bytes : int64
+  ; expected_body_length : int64 option
+    (* From Content-Length, unless the response has no body: the response to a
+       HEAD request, 204 and 304 *)
   ; mutable trailers_parser : Stream.partial_headers option
   ; mutable end_stream_received : bool
   }
@@ -74,14 +77,27 @@ type state =
 
 type t = (state, error, error_handler) Stream.t
 
-let create_active_response response response_body =
+let create_active_response ?expected_body_length response response_body =
   Stream.ActiveMessage
     { response
     ; response_body
     ; response_body_bytes = Int64.zero
+    ; expected_body_length
     ; trailers_parser = None
     ; end_stream_received = false
     }
+
+(* From RFC9113§8.1.1:
+ *   A request or response is also malformed if the value of a
+ *   content-length header field does not equal the sum of the DATA frame
+ *   payload lengths that form the content, unless the message is defined as
+ *   having no content. *)
+let body_shorter_than_its_length
+      { response_body_bytes; expected_body_length; _ }
+  =
+  match expected_body_length with
+  | Some len -> Int64.compare response_body_bytes len < 0
+  | None -> false
 
 let response_body_exn (t : t) =
   match t.state with
