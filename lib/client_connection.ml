@@ -488,10 +488,17 @@ let handle_response_headers t stream ~end_stream active_request headers =
  *   frame with the END_STREAM flag set that carries an informational status
  *   code is malformed (Section 8.1.1).
  *
- * An interim response is dropped: the stream waits for the final one. *)
+ * An interim response is dropped: the stream waits for the final one. The
+ * status is checked as a string: one that is not a number is left to
+ * [handle_response_headers]. *)
 let is_interim_response respd headers =
+  let is_digit c = c >= '0' && c <= '9' in
   match respd.Stream.state, Headers.get_multi_pseudo headers "status" with
-  | Active _, [ status ] -> Status.is_informational (Status.of_string status)
+  | Active _, [ status ] ->
+    String.length status = 3
+    && status.[0] = '1'
+    && is_digit status.[1]
+    && is_digit status.[2]
   | _ -> false
 
 let handle_interim_response t ~end_stream respd =
