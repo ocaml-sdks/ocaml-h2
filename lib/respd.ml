@@ -108,6 +108,16 @@ let close_stream (t : t) =
     response_info.end_stream_received <- true
   | _ -> ()
 
+(* The connection ends after the response was received in full, while the
+ * request body had not ended: the response stands, and the request body can
+ * no longer be sent, which the response did not need. *)
+let finish_after_response (t : t) =
+  match t.state with
+  | Active (Open (ActiveMessage { end_stream_received = true; _ }), s) ->
+    Body.Writer.close_and_drain s.request_body;
+    Stream.finish_stream t Finished
+  | _ -> ()
+
 let _report_error (t : t) ?response_body (error : error) error_code =
   match t.error_code with
   | No_error ->

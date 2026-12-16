@@ -978,6 +978,56 @@ module Client_connection_tests = struct
       | _ -> false);
     writer_yielded t
 
+  (* The response ends while the request body is still open, then the
+   * connection ends: the response and its body stand. *)
+  let test_eof_after_response () =
+    (* The connection's own error: it ended without a GOAWAY frame. *)
+    let t = create_and_handle_preface ~error_handler:ignore () in
+    let request = Request.create ~scheme:"http" `POST "/" in
+    let errors = ref 0 in
+    let body = Buffer.create 16 in
+    let eof = ref false in
+    let request_body =
+      Client_connection.request
+        t
+        request
+        ~flush_headers_immediately:true
+        ~error_handler:(fun _ -> incr errors)
+        ~response_handler:(fun _ response_body ->
+          let rec read () =
+            Body.Reader.schedule_read
+              response_body
+              ~on_eof:(fun () -> eof := true)
+              ~on_read:(fun bs ~off ~len ->
+                Buffer.add_string body (Bigstringaf.substring bs ~off ~len);
+                read ())
+          in
+          read ())
+    in
+    flush_request t;
+    let stream = opt_exn (Scheduler.find t.streams 1l) in
+    let hpack_encoder = Hpack.Encoder.create 4096 in
+    read_response
+      t
+      hpack_encoder
+      ~flags:Flags.(default_flags |> set_end_header)
+      (Response.create `OK);
+    read_response_body t "response";
+    ignore (read_eof t Bigstringaf.empty ~off:0 ~len:0 : int);
+    Alcotest.(check int) "No error for the request" 0 !errors;
+    Alcotest.(check string) "The body" "response" (Buffer.contents body);
+    Alcotest.(check bool) "The body's end" true !eof;
+    Alcotest.(check bool)
+      "The request body is closed"
+      true
+      (Body.Writer.is_closed request_body);
+    Alcotest.(check bool)
+      "The stream is closed"
+      true
+      (match stream.Stream.state with
+      | Closed { reason = Finished; _ } -> true
+      | _ -> false)
+
   (* A DATA frame after the response ended, while the request body is still
    * open: a stream error. *)
   let test_data_after_response_end () =
@@ -1859,6 +1909,9 @@ module Client_connection_tests = struct
       , `Quick
       , test_response_ends_before_request ~response_end:`Trailers )
     ; "DATA after the response ended", `Quick, test_data_after_response_end
+    ; ( "the connection ends after the response, before the request"
+      , `Quick
+      , test_eof_after_response )
     ; ( "continuation frame on another stream"
       , `Quick
       , test_continuation_frame_other_stream )

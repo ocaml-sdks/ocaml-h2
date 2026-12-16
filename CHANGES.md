@@ -1,6 +1,9 @@
 Unreleased
 --------------
 
+- h2 (client): when the connection ends after a response ended but before
+  the request body did, the response stands, and its body is read to its
+  end; the stream failed with `` `Malformed_response "unexpected eof" ``
 - h2 (client): when the response ends while the request body is still open,
   keep the stream "half-closed (remote)" and close it once the request body
   ends. A response ending with HEADERS or DATA left the stream open until the
