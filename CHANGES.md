@@ -126,9 +126,10 @@ Unreleased
   dropped: the decoding table marked the transitions that output no
   symbol with `'\000'`, which is also a symbol. The table now marks them
   with -1 ([#275](https://github.com/anmonteiro/ocaml-h2/issues/275))
-- h2: check header names and values as RFC 9113 §8.2 asks: a name with
-  control characters, spaces, uppercase letters or bytes from 0x80, or a
-  value with NUL, CR or LF, makes a request or a response malformed, as
+- h2: check header names and values as RFC 9113 §8.2 asks: a name that is
+  not a token (RFC 9110 §5.1), such as one with control characters, spaces,
+  delimiters like `{`, uppercase letters or bytes from 0x80, or a value
+  with NUL, CR or LF, makes a request or a response malformed, as
   do the connection-specific headers `Keep-Alive`, `Proxy-Connection`,
   `Transfer-Encoding` and `Upgrade`, besides `Connection`
 - h2 (client): reject malformed response headers, which were not checked:

@@ -178,7 +178,16 @@ end
  *   name that starts with a single colon, field names MUST NOT include a
  *   colon (ASCII COLON, 0x3a).
  *
- * The name is not empty either: it is a token (RFC9110§5.1). *)
+ * From RFC9110§5.1:
+ *   field-name = token
+ *
+ * and RFC9110§5.6.2:
+ *   tchar = "!" / "#" / "$" / "%" / "&" / "'" / "*" / "+" / "-" / "." /
+ *     "^" / "_" / "`" / "|" / "~" / DIGIT / ALPHA
+ *
+ * The name is a token, not empty, in lowercase, after the colon of a
+ * pseudo-header field. This excludes the characters above, and also the
+ * delimiters, such as '{' or '"', as HTTP/1.1 parsers do. *)
 let valid_field_name name =
   let len = String.length name in
   let start = if Pseudo.is_pseudo name then 1 else 0 in
@@ -186,13 +195,13 @@ let valid_field_name name =
   &&
   let rec loop i =
     i >= len
-    ||
-    let c = Char.code (String.unsafe_get name i) in
-    c > 0x20
-    && c < 0x7f
-    && (not (CI.char_is_upper c))
-    && c <> 0x3a
-    && loop (i + 1)
+    || ((match String.unsafe_get name i with
+          | 'a' .. 'z' | '0' .. '9' -> true
+          | '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^'
+          | '_' | '`' | '|' | '~' ->
+            true
+          | _ -> false)
+       && loop (i + 1))
   in
   loop start
 

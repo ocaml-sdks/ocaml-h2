@@ -1630,6 +1630,11 @@ module Client_connection_tests = struct
       ; "a name with a space", [ "x a", "b" ], "malformed"
       ; "an empty name", [ "", "b" ], "malformed"
       ; "a name with a colon", [ "x:a", "b" ], "malformed"
+      ; "a name with a brace", [ "x-{", "b" ], "malformed"
+      ; "a name with a double quote", [ "x\"a", "b" ], "malformed"
+      ; ( "a name with all the other token characters"
+        , [ "!#$%&'*+-.^_`|~09", "b" ]
+        , "accepted" )
       ; "keep-alive", [ "keep-alive", "timeout=5" ], "malformed"
       ; "transfer-encoding", [ "transfer-encoding", "chunked" ], "malformed"
       ; "upgrade", [ "upgrade", "h2c" ], "malformed"
