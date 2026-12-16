@@ -1,6 +1,32 @@
 Unreleased
 --------------
 
+- h2 (client): after the server's GOAWAY, once no stream is left, the
+  frames that follow are not read, whether they came in the same read as
+  the GOAWAY frame or later. A frame in error in the same read made a
+  connection error of a graceful shutdown
+- h2 (client): set the last stream identifier of the GOAWAY frames that the
+  client sends to the last stream the server pushed (0 if none), instead of
+  the last stream the client opened
+- h2 (client): handle GOAWAY frames from the server gracefully. Streams above
+  the frame's last stream identifier fail with
+  `` `Protocol_error (RefusedStream, _) `` (safe to retry); with NO_ERROR, the
+  other streams go on, and the connection is shut down once they have
+  completed, instead of at once. A GOAWAY frame with another error code fails
+  all the streams with it. `request` fails, with `RefusedStream`, once a
+  GOAWAY frame has been received or sent (after `shutdown` or a connection
+  error); `Client_connection.is_going_away` tells whether that is the case
+  ([#240](https://github.com/anmonteiro/ocaml-h2/issues/240))
+- h2 (client): when the response ends while the request body is still open,
+  keep the stream "half-closed (remote)" and close it once the request body
+  ends. A response ending with HEADERS or DATA left the stream open until the
+  connection closed; a response ending with trailers closed the stream at
+  once, and the rest of the request body was never sent. A DATA frame received
+  after the response ended is now a stream error (STREAM_CLOSED), a HEADERS
+  frame a connection error (STREAM_CLOSED)
+- h2 (client): accept response trailers split over HEADERS and CONTINUATION
+  frames. The stream was closed after the HEADERS frame, and the CONTINUATION
+  frame caused a connection error
 - h2: a connection error fails the streams still open. They were not told:
   in the client, their response bodies waited for ever, unless the runtime
   called `read_eof` afterwards; in the server, their request bodies waited
