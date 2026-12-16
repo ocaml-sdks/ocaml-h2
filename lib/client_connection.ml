@@ -366,6 +366,12 @@ let handle_response_headers t stream ~end_stream active_request headers =
       respd
       (`Malformed_response "invalid response headers")
       ProtocolError
+  | [ status ] when not (Headers.valid_status status) ->
+    set_error_and_handle
+      t
+      respd
+      (`Malformed_response "invalid :status")
+      ProtocolError
   | [ status ] ->
     let response = Response.create ~headers (Status.of_string status) in
     (* Note: a response that ends the stream with a non-zero content-length

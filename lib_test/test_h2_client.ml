@@ -927,6 +927,52 @@ module Client_connection_tests = struct
       true
       !error_handler_called
 
+  let test_invalid_status () =
+    List.iter
+      (fun status ->
+         let t = create_and_handle_preface () in
+         let request = Request.create ~scheme:"http" `GET "/" in
+         let error = ref None in
+         let error_handler e = error := Some e in
+         let response_handler _response _response_body =
+           Alcotest.failf "Response handler called for status %S" status
+         in
+         let request_body =
+           Client_connection.request
+             t
+             request
+             ~flush_headers_immediately:true
+             ~error_handler
+             ~response_handler
+         in
+         Body.Writer.close request_body;
+         flush_request t;
+         let hpack_encoder = Hpack.Encoder.create 4096 in
+         read_frames
+           t
+           [ { Frame.frame_header =
+                 { payload_length = 0
+                 ; stream_id = 1l
+                 ; flags =
+                     Flags.(default_flags |> set_end_stream |> set_end_header)
+                 ; frame_type = Headers
+                 }
+             ; frame_payload =
+                 Frame.Headers
+                   ( Priority.default_priority
+                   , encode_headers
+                       hpack_encoder
+                       Headers.(of_list [ ":status", status ]) )
+             }
+           ];
+         Alcotest.(check bool)
+           (Printf.sprintf "Status %S: the response is malformed" status)
+           true
+           (match !error with
+           | Some (`Malformed_response _) -> true
+           | _ -> false))
+      [ "2"; "20"; "2000"; "000"; "099"; "abc"; "0x64"; "+20"; "2_0" ]
+
   let test_stream_transitions_state () =
     let t = create_and_handle_preface () in
     let request = Request.create ~scheme:"http" `GET "/" in
@@ -3891,6 +3937,7 @@ module Client_connection_tests = struct
     ; "data larger than declared", `Quick, test_data_larger_than_reported
     ; "stream error on idle stream", `Quick, test_stream_error_on_idle_stream
     ; "continuation frame (success)", `Quick, test_continuation_frame
+    ; "invalid :status", `Quick, test_invalid_status
     ; ( "stream correctly transitions state"
       , `Quick
       , test_stream_transitions_state )

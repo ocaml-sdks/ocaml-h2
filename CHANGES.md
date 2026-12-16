@@ -157,6 +157,9 @@ Unreleased
   in CONTINUATION frames, made `read` raise `Failure` (Angstrom refuses an
   initial buffer of 0 bytes). The buffer has at least 2 bytes now: Angstrom
   cannot grow a buffer of 1 byte, and loops for ever
+- h2: a response whose `:status` is not three digits, or is below 100, is
+  malformed. The client raised `Failure` out of `read`, from
+  `Status.of_string`
 
 0.13.0 2024-09-04
 --------------

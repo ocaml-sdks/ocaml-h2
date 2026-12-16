@@ -240,6 +240,17 @@ let fold ~f ~init t =
 
 let exists ~f t = List.exists (fun { name; value; _ } -> f name value) t
 
+(* From RFC9110§15:
+ *   The status code of a response is a three-digit integer code [...]
+ *
+ * Status codes up to 999 are kept, as HTTP/1.x does, but a value of fewer
+ * or more than three digits, or below 100, makes the response malformed. *)
+let valid_status s =
+  String.length s = 3
+  && (match s.[0] with '1' .. '9' -> true | _ -> false)
+  && (match s.[1] with '0' .. '9' -> true | _ -> false)
+  && match s.[2] with '0' .. '9' -> true | _ -> false
+
 let valid_headers ?(is_request = true) t =
   match
     List.exists (fun name -> mem t name) connection_specific, get t "TE"
