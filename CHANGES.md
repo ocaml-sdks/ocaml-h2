@@ -123,6 +123,10 @@ Unreleased
   read are not processed (RFC 9113 §5.4.1): the reader closes at once, where
   it closed once the GOAWAY frame was written. A response, or a request,
   that came in the same read as the error was processed
+- h2: a HEADERS frame with an empty header block fragment, the block coming
+  in CONTINUATION frames, made `read` raise `Failure` (Angstrom refuses an
+  initial buffer of 0 bytes). The buffer has at least 2 bytes now: Angstrom
+  cannot grow a buffer of 1 byte, and loops for ever
 
 0.13.0 2024-09-04
 --------------
