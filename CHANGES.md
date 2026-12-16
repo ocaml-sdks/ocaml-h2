@@ -1,3 +1,12 @@
+Unreleased
+--------------
+
+- h2: the largest frame that a connection sends is 16,384 octets until the
+  peer's SETTINGS_MAX_FRAME_SIZE says otherwise. It was the largest frame
+  that the connection accepts, `Config.read_buffer_size`: with a value above
+  16,384, a peer that kept the default got frames larger than it allows,
+  which RFC 9113 §4.2 makes a FRAME_SIZE_ERROR
+
 0.13.0 2024-09-04
 --------------
 
