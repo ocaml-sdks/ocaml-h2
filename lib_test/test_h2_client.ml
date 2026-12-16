@@ -1010,6 +1010,57 @@ module Client_connection_tests = struct
          `OK);
     Alcotest.(check bool) "Response handler called" true !handler_called
 
+  (* Headers that RFC9113§8.2 makes malformed: the response handler is not
+     called, and the error handler gets [`Malformed_response]. *)
+  let test_invalid_response_headers () =
+    let response_with headers =
+      let t = create_and_handle_preface () in
+      let request = Request.create ~scheme:"http" `GET "/" in
+      let handler_called = ref false in
+      let error = ref None in
+      let request_body =
+        Client_connection.request
+          t
+          request
+          ~flush_headers_immediately:true
+          ~error_handler:(fun e -> error := Some e)
+          ~response_handler:(fun _ _ -> handler_called := true)
+      in
+      flush_request t;
+      Body.Writer.close request_body;
+      let _, lenv = flush_pending_writes t in
+      report_write_result t (`Ok lenv);
+      let hpack_encoder = Hpack.Encoder.create 4096 in
+      read_response
+        t
+        hpack_encoder
+        (Response.create ~headers:(Headers.of_list headers) `OK);
+      match !error with
+      | Some (`Malformed_response _) when not !handler_called -> "malformed"
+      | Some _ -> "another error"
+      | None -> if !handler_called then "accepted" else "nothing"
+    in
+    List.iter
+      (fun (what, headers, expected) ->
+         Alcotest.(check string) what expected (response_with headers))
+      [ "a value with CR and LF", [ "x-a", "b\r\nx-b: c" ], "malformed"
+      ; "a value with NUL", [ "x-a", "b\000c" ], "malformed"
+      ; "an uppercase name", [ "X-A", "b" ], "malformed"
+      ; "a name with a space", [ "x a", "b" ], "malformed"
+      ; "an empty name", [ "", "b" ], "malformed"
+      ; "a name with a colon", [ "x:a", "b" ], "malformed"
+      ; "a name with a brace", [ "x-{", "b" ], "malformed"
+      ; "a name with a double quote", [ "x\"a", "b" ], "malformed"
+      ; ( "a name with all the other token characters"
+        , [ "!#$%&'*+-.^_`|~09", "b" ]
+        , "accepted" )
+      ; "keep-alive", [ "keep-alive", "timeout=5" ], "malformed"
+      ; "transfer-encoding", [ "transfer-encoding", "chunked" ], "malformed"
+      ; "upgrade", [ "upgrade", "h2c" ], "malformed"
+      ; "bytes from 0x80 in a value", [ "x-a", "caf\xc3\xa9" ], "accepted"
+      ; "a tab in a value", [ "x-a", "b\tc" ], "accepted"
+      ]
+
   let test_unexpected_eof () =
     let t = create_and_handle_preface () in
     let request = Request.create ~scheme:"http" `GET "/" in
@@ -1621,6 +1672,7 @@ module Client_connection_tests = struct
       , `Quick
       , test_nonzero_content_length_no_data_frames )
     ; "premature remote close with pending bytes", `Quick, test_unexpected_eof
+    ; "invalid response headers", `Quick, test_invalid_response_headers
     ; ( "request, server sends RST_STREAM with NO_ERROR"
       , `Quick
       , test_request_rst_stream_no_error )
