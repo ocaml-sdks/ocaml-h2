@@ -1117,6 +1117,59 @@ module Server_connection_tests = struct
       (`Ok (String.length window_update_and_response_frames));
     writer_yields t
 
+  (* The client resets the stream while the request handler works on it:
+   * the handler's response, which comes later, is dropped. *)
+  let test_respond_after_reset ~streaming () =
+    let reqd = ref None in
+    let t = create_and_handle_preface (fun r -> reqd := Some r) in
+    read_request t (Request.create ~scheme:"http" `GET "/");
+    let rst_stream =
+      { Frame.frame_header =
+          { payload_length = 0
+          ; stream_id = 1l
+          ; flags = Flags.default_flags
+          ; frame_type = RSTStream
+          }
+      ; frame_payload = Frame.RSTStream Error_code.Cancel
+      }
+    in
+    read_frames t [ rst_stream ];
+    (match next_write_operation t with
+    | `Write iovecs -> report_write_result t (`Ok (IOVec.lengthv iovecs))
+    | _ -> ());
+    let reqd = Option.get !reqd in
+    if streaming
+    then (
+      let body = Reqd.respond_with_streaming reqd (Response.create `OK) in
+      Alcotest.(check bool)
+        "The body is closed"
+        true
+        (Body.Writer.is_closed body);
+      Body.Writer.write_string body "dropped";
+      Body.Writer.close body)
+    else Reqd.respond_with_string reqd (Response.create `OK) "dropped";
+    writer_yields t
+
+  (* A second response, once the first is sent and the stream finished, is an
+   * error, as it is while the stream is open. *)
+  let test_respond_twice_after_finish () =
+    let reqd = ref None in
+    let t =
+      create_and_handle_preface (fun r ->
+        reqd := Some r;
+        Reqd.respond_with_string r (Response.create `OK) "")
+    in
+    read_request t (Request.create ~scheme:"http" `GET "/");
+    (match next_write_operation t with
+    | `Write iovecs -> report_write_result t (`Ok (IOVec.lengthv iovecs))
+    | _ -> Alcotest.fail "Expected the response to be written");
+    writer_yields t;
+    Alcotest.check_raises
+      "A second response fails"
+      (Failure "h2.Reqd.respond_with_*: response already complete")
+      (fun () ->
+         Reqd.respond_with_string (Option.get !reqd) (Response.create `OK) "")
+
   let test_flow_control () =
     let body_read_called = ref false in
     let request = Request.create ~scheme:"http" `GET "/" in
@@ -1397,6 +1450,15 @@ module Server_connection_tests = struct
       , `Quick
       , test_reading_request_body )
     ; "accepting multiple RST_STREAM frames", `Quick, test_rst_stream_frames
+    ; ( "a response after the client reset the stream"
+      , `Quick
+      , test_respond_after_reset ~streaming:false )
+    ; ( "a streaming response after the client reset the stream"
+      , `Quick
+      , test_respond_after_reset ~streaming:true )
+    ; ( "a second response after the stream finished"
+      , `Quick
+      , test_respond_twice_after_finish )
     ; "flow control", `Quick, test_flow_control
     ; ( "flow control -- can send empty data frame"
       , `Quick
