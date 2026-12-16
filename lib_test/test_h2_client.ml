@@ -675,6 +675,46 @@ module Client_connection_tests = struct
       true
       !error_handler_called
 
+  let test_frame_on_finished_stream () =
+    let t = create_and_handle_preface () in
+    let request = Request.create ~scheme:"http" `GET "/" in
+    let error_handler _ =
+      Alcotest.fail "Error handler called after the response ended"
+    in
+    let body_ended = ref false in
+    let response_handler _response response_body =
+      Body.Reader.schedule_read
+        response_body
+        ~on_eof:(fun () -> body_ended := true)
+        ~on_read:(fun _ ~off:_ ~len:_ -> ())
+    in
+    let request_body =
+      Client_connection.request
+        t
+        request
+        ~flush_headers_immediately:true
+        ~error_handler
+        ~response_handler
+    in
+    Body.Writer.close request_body;
+    flush_request t;
+    let hpack_encoder = Hpack.Encoder.create 4096 in
+    read_response t hpack_encoder (Response.create `OK);
+    Alcotest.(check bool) "Response body ended" true !body_ended;
+    Alcotest.(check bool)
+      "The closed stream is still tracked"
+      true
+      (match Scheduler.find t.streams 1l with Some _ -> true | None -> false);
+    (* From RFC9113§6.1:
+     *   If a DATA frame is received whose stream is not in the "open" or
+     *   "half-closed (local)" state, the recipient MUST respond with a
+     *   stream error (Section 5.4.2) of type STREAM_CLOSED. *)
+    read_response_body t "late";
+    Alcotest.(check read_operation)
+      "The connection goes on"
+      `Read
+      (next_read_operation t)
+
   let test_stream_transitions_state () =
     let t = create_and_handle_preface () in
     let request = Request.create ~scheme:"http" `GET "/" in
@@ -1595,6 +1635,9 @@ module Client_connection_tests = struct
     ; "data larger than declared", `Quick, test_data_larger_than_reported
     ; "stream error on idle stream", `Quick, test_stream_error_on_idle_stream
     ; "continuation frame (success)", `Quick, test_continuation_frame
+    ; ( "DATA frame on a stream whose response ended"
+      , `Quick
+      , test_frame_on_finished_stream )
     ; ( "stream correctly transitions state"
       , `Quick
       , test_stream_transitions_state )

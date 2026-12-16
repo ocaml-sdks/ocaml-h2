@@ -1,3 +1,11 @@
+Unreleased
+--------------
+
+- h2: a frame for a stream whose response was received in full no longer
+  calls the stream's error handler. It was called only while the closed
+  stream was still tracked, so the outcome depended on how the peer's bytes
+  were split across reads
+
 0.13.0 2024-09-04
 --------------
 

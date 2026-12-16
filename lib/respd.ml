@@ -136,6 +136,12 @@ let report_error (t : t) error error_code =
     (* Streams in the reserved state don't yet have a stream-level error
      * handler registered with them *)
     ()
+  | Closed { reason = Finished; _ } ->
+    (* The response was received in full. A frame that arrives for the stream
+     * while it is still tracked is an error of the peer's, not of the
+     * request. As in [Reqd.report_error], the error handler isn't called:
+     * whether it was would depend on how long the stream stays tracked. *)
+    ()
   | Idle | Closed _ ->
     (* Not allowed to send RST_STREAM frames in these states *)
     ignore (_report_error t error error_code)
