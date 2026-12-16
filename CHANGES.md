@@ -1,3 +1,14 @@
+Unreleased
+--------------
+
+- h2 (server): a response to a stream that the client reset, which the
+  request handler cannot see coming, is dropped; it hit `assert false` in
+  `Reqd`. `Reqd.respond_with_streaming` then gives a closed body.
+  `Reqd.push` on a closed stream gives `` Error `Stream_cant_push ``, and
+  `Reqd.response_exn` raises `Failure`, where both hit `assert false`.
+  `Reqd.schedule_trailers` drops the trailers of a reset stream, where it
+  raised `Failure`
+
 0.13.0 2024-09-04
 --------------
 

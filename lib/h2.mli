@@ -495,7 +495,11 @@ module Reqd : sig
       stream completes.
 
       From {{:https://tools.ietf.org/html/rfc7540#section-8.1} RFC7540§8.1}: An
-      HTTP request/response exchange fully consumes a single stream. *)
+      HTTP request/response exchange fully consumes a single stream.
+
+      If the stream was reset before the response starts, by the client or
+      after an error, the response is dropped: {!respond_with_streaming} then
+      gives a closed body, which drops what is written to it. *)
 
   val respond_with_string : t -> Response.t -> string -> unit
   val respond_with_bigstring : t -> Response.t -> Bigstringaf.t -> unit
@@ -510,7 +514,8 @@ module Reqd : sig
   (** [schedule_trailers reqd trailers] schedules a list of trailers to be sent
       before the stream is closed, concluding the HTTP message. Should only be
       used after {!respond_with_streaming}. Raises [Failure] if trailers have
-      already been scheduled. See
+      already been scheduled. On a stream that was reset, they are dropped,
+      as the response body is. See
       {{:https://tools.ietf.org/html/rfc7540#section-8.1} RFC7540§8.1} for more
       information *)
 
