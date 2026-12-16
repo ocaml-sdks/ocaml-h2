@@ -147,7 +147,7 @@ let response_exn (t : t) =
     | Waiting -> failwith "h2.Reqd.response_exn: response has not started"
     | Streaming { response; _ } | Fixed { response; _ } | Complete response ->
       response)
-  | Closed _ -> assert false
+  | Closed _ -> failwith "h2.Reqd.response_exn: stream already closed"
 
 let send_fixed_response (t : t) s response data =
   match s.response_state with
@@ -216,6 +216,17 @@ let close_stream_if_complete (t : t) s =
     Writer.flush t.writer (fun _reason -> Stream.finish_stream t Finished)
   | _ -> ()
 
+(* A response to a stream that is closed. The client may reset a stream
+ * while the request handler works on it, or the handler may respond after
+ * an error closed it: the handler cannot tell, so the response is dropped,
+ * as a streaming response's body is when the stream resets while it is
+ * written. Once the stream has finished, its response was sent: a second
+ * one is an error, as it is while the stream is open. *)
+let respond_on_closed_stream name (closed : Stream.closed) =
+  match closed.reason with
+  | Finished -> failwith ("h2.Reqd." ^ name ^ ": response already complete")
+  | ResetByUs _ | ResetByThem _ -> ()
+
 let unsafe_respond_with_data (t : t) response data =
   match t.state with
   | Idle | Active (Open (WaitingForPeer | PartialHeaders _), _) -> assert false
@@ -232,7 +243,7 @@ let unsafe_respond_with_data (t : t) response data =
       (* TODO(anmonteiro): different if closed? *)
       t.state <- Active (HalfClosed request_info, stream);
       close_stream_if_complete t stream)
-  | Closed _ -> assert false
+  | Closed closed -> respond_on_closed_stream "respond_with_*" closed
 
 let respond_with_string (t : t) response str =
   match t.error_code with
@@ -287,7 +298,10 @@ let unsafe_respond_with_streaming (t : t) ~flush_headers_immediately response =
       (* TODO(anmonteiro): different if closed? *)
       t.state <- Active (HalfClosed request_info, stream));
     response_body
-  | Closed _ -> assert false
+  | Closed closed ->
+    respond_on_closed_stream "respond_with_streaming" closed;
+    (* A closed body: what is written to it is dropped. *)
+    Body.Writer.create_empty ~writer:t.writer
 
 let respond_with_streaming (t : t) ?(flush_headers_immediately = false) response
   =
@@ -340,7 +354,11 @@ let unsafe_push (t : t) request =
   | Active ((Open (FullHeaders | ActiveMessage _) | HalfClosed _), stream) ->
     start_push_stream t stream request
   (* Already checked in `push` *)
-  | Reserved _ | Closed _ -> assert false
+  | Reserved _ -> assert false
+  (* From RFC7540§6.6:
+   *   PUSH_PROMISE frames MUST only be sent on a peer-initiated stream that
+   *   is in either the "open" or "half-closed (remote)" state. *)
+  | Closed _ -> Error `Stream_cant_push
 
 let push (t : t) request =
   match t.error_code with
