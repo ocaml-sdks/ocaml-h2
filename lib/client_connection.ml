@@ -279,6 +279,12 @@ let handle_response_headers t stream ~end_stream active_request headers =
    * Note: in the branches where a malformed response is detected, the response
    * handler is not called. *)
   match Headers.get_multi_pseudo headers "status" with
+  | [ status ] when not (Headers.valid_status status) ->
+    set_error_and_handle
+      t
+      respd
+      (`Malformed_response "invalid :status")
+      ProtocolError
   | [ status ] ->
     let response = Response.create ~headers (Status.of_string status) in
     (* Note: we don't need to check for `end_stream` flag + a non-zero body

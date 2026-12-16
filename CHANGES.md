@@ -1,3 +1,10 @@
+Unreleased
+--------------
+
+- h2: a response whose `:status` is not three digits, or is below 100, is
+  malformed. The client raised `Failure` out of `read`, from
+  `Status.of_string`
+
 0.13.0 2024-09-04
 --------------
 
