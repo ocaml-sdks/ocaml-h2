@@ -218,6 +218,9 @@ let is_going_away t = t.did_send_go_away || t.go_away_last_stream_id <> None
  * streams that the server lets complete have completed. This is checked when
  * the runtime asks for the next read or write operation, rather than when a
  * stream closes, which can happen while the streams are being iterated. *)
+let is_drained t =
+  Option.is_some t.go_away_last_stream_id && t.active_streams = 0
+
 let shutdown_if_drained t =
   match t.go_away_last_stream_id with
   | Some _ when (not t.did_send_go_away) && t.active_streams = 0 -> shutdown t
@@ -1605,7 +1608,7 @@ let create ?(config = Config.default) ?push_handler ~error_handler () =
     | _ when Reader.is_closed t.reader ->
       (* After a connection error: see [report_error]. *)
       ()
-    | _ when Option.is_some t.go_away_last_stream_id && t.active_streams = 0 ->
+    | _ when is_drained t ->
       (* After the server's GOAWAY, no stream is left: the connection shuts
        * down, and what follows is not read, whether it came in the same read
        * as the GOAWAY frame or later. *)
@@ -1945,6 +1948,13 @@ let next_read_operation t =
   if Reader.is_closed t.reader then shutdown_reader t;
   match Reader.next t.reader with
   | (`Read | `Close) as operation -> operation
+  | `Error _ when is_drained t ->
+    (* After the server's GOAWAY, no stream is left: the connection shuts
+     * down, and an error in what follows, such as a frame cut short by the
+     * end of the connection, is not reported, as in [frame_handler]. Our
+     * GOAWAY frame may not have been written yet, which closes the reader. *)
+    shutdown_reader t;
+    `Close
   | `Error e ->
     report_error t e;
     (match e with
@@ -1973,7 +1983,10 @@ let unexpected_eof t =
           ProtocolError)
     t.streams;
   fail_pending_pings t;
-  report_connection_error t ~reason:"unexpected eof" ProtocolError
+  (* After the server's GOAWAY, once no stream is left, the server may close
+   * the connection: the end is expected. *)
+  if not (is_drained t)
+  then report_connection_error t ~reason:"unexpected eof" ProtocolError
 
 let read_eof t bs ~off ~len =
   let bytes_read = Reader.read_with_more t.reader bs ~off ~len Complete in

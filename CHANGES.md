@@ -3,8 +3,10 @@ Unreleased
 
 - h2 (client): after the server's GOAWAY, once no stream is left, the
   frames that follow are not read, whether they came in the same read as
-  the GOAWAY frame or later. A frame in error in the same read made a
-  connection error of a graceful shutdown
+  the GOAWAY frame or later, and the end of the connection is no error. A
+  frame in error in the same read, or the server closing the connection
+  before the client's GOAWAY was written, made a connection error of a
+  graceful shutdown
 - h2 (client): set the last stream identifier of the GOAWAY frames that the
   client sends to the last stream the server pushed (0 if none), instead of
   the last stream the client opened
