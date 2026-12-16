@@ -68,8 +68,8 @@ let encode t s =
     Faraday.write_uint8 t (!bits lsr 32))
 
 let decode =
-  let[@inline] add_output buffer c =
-    if c <> '\000' then Buffer.add_char buffer c
+  let[@inline] add_output buffer symbol =
+    if symbol >= 0 then Buffer.add_char buffer (Char.unsafe_chr symbol)
   in
   let[@inline] exists_in_huffman_table token = token <> -1 in
   fun s ->

@@ -132,11 +132,10 @@ let output_transition (id, accept, symbol) =
       }
       None
   in
-  let output_char = function
-    | Some c -> Exp.constant (Pconst_char c)
-    | None -> Exp.constant (Pconst_char '\000')
-  in
-  Exp.tuple [ output_int id; output_bool accept; output_char symbol ]
+  (* The symbol's code, or -1 for a transition without one: '\000' is a symbol
+     too. *)
+  let output_symbol symbol = output_int (Option.map Char.code symbol) in
+  Exp.tuple [ output_int id; output_bool accept; output_symbol symbol ]
 
 let mk_decode_table tree =
   let rec loop tree (i, acc) =

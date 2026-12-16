@@ -541,6 +541,27 @@ let test_damaged_blocks () =
     done
   done
 
+(* Each byte, NUL included, in a value long enough that the encoder codes it
+   with Huffman's code: the value comes back as it was. *)
+let test_huffman_every_byte () =
+  for b = 0 to 255 do
+    let value =
+      String.make 20 'a' ^ String.make 1 (Char.chr b) ^ String.make 20 'a'
+    in
+    let hs = [ { name = "x-a"; value; sensitive = false } ] in
+    let encoder = Encoder.create 4096 in
+    let wire = encode_headers encoder hs in
+    Alcotest.(check bool)
+      "Huffman's code is used"
+      true
+      (String.length wire < String.length value);
+    let decoder = Decoder.create 4096 in
+    match decode_headers decoder 4096 wire with
+    | [ h ] ->
+      Alcotest.(check string) (Printf.sprintf "byte %d" b) value h.value
+    | _ -> Alcotest.fail "one header expected"
+  done
+
 let () =
   let fixtures_dir = "hpack-test-case" in
   let raw_data_dir = Filename.concat fixtures_dir "raw-data" in
@@ -577,5 +598,6 @@ let () =
          , test_table_size_changes )
        ; "Integers too long", `Quick, test_long_integers
        ; "Damaged blocks", `Quick, test_damaged_blocks
+       ; "Huffman's code, every byte", `Quick, test_huffman_every_byte
        ] )
     :: suites)
