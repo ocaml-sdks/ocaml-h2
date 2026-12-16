@@ -1,6 +1,9 @@
 Unreleased
 --------------
 
+- h2 (client): when the connection ends after a response ended but before
+  the request body did, the response stands, and its body is read to its
+  end; the stream failed with `` `Malformed_response "unexpected eof" ``
 - h2 (server): a response to a stream that the client reset, which the
   request handler cannot see coming, is dropped; it hit `assert false` in
   `Reqd`. `Reqd.respond_with_streaming` then gives a closed body.

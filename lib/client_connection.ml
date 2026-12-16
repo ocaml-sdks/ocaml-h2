@@ -1976,6 +1976,9 @@ let unexpected_eof t =
     ~f:(fun (Stream { descriptor; _ }) ->
       match descriptor.state with
       | Idle | Reserved _ | Closed _ -> ()
+      | Active (Open (ActiveMessage { end_stream_received = true; _ }), _) ->
+        (* The response came in full: its body is read to its end. *)
+        Respd.finish_after_response descriptor
       | Active _ ->
         Respd.report_error
           descriptor
