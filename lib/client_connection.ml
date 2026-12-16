@@ -609,25 +609,25 @@ let process_headers_frame t { Frame.frame_header; _ } headers_block =
         frame_header
         headers_block;
       Stream.finish_stream descriptor Finished
-    | Closed { reason = ResetByThem _; _ } ->
-      (* From RFC7540§5.1:
-       *   closed: [...] An endpoint that receives any frame other than
-       *   PRIORITY after receiving a RST_STREAM MUST treat that as a
-       *   stream error (Section 5.4.2) of type STREAM_CLOSED.
+    | Closed _ ->
+      (* From RFC9113§5.1:
+       *   closed: [...] An endpoint MAY treat receipt of any other type of
+       *   frame on a closed stream as a connection error (Section 5.4.1) of
+       *   type STREAM_CLOSED [...] An endpoint can perform this minimal
+       *   processing for all streams that are in the "closed" state.
        *
-       * The connection goes on: the header block is decoded first. *)
-      discard_headers_frame t frame_header headers_block;
-      report_stream_error t stream_id Error_code.StreamClosed
-    | Closed { reason = ResetByUs _; _ } ->
-      (* The server may have sent the frame before it got our RST_STREAM
-       * frame. *)
+       * The header block is decoded and dropped, as for a closed stream that
+       * is no longer tracked (above): whether the stream is still tracked
+       * depends on how many reads ago it was closed, and the outcome must
+       * not. The server may also have sent the frame before it got our
+       * RST_STREAM frame. *)
       discard_headers_frame t frame_header headers_block
     (* From RFC7540§5.1:
      *   reserved (local): [...] Receiving any type of frame other than
      *   RST_STREAM, PRIORITY, or WINDOW_UPDATE on a stream in this state
      *   MUST be treated as a connection error (Section 5.4.1) of type
      *   PROTOCOL_ERROR. *)
-    | Reserved _ | Closed _ ->
+    | Reserved _ ->
       (* From RFC7540§5.1:
        *   Similarly, an endpoint that receives any frames after receiving
        *   a frame with the END_STREAM flag set MUST treat that as a
@@ -725,9 +725,16 @@ let process_data_frame t { Frame.frame_header; _ } bstr =
        *   a stream in this state MUST be treated as a connection error
        *   (Section 5.4.1) of type PROTOCOL_ERROR. *)
       report_connection_error t Error_code.ProtocolError
-    (* This is technically in the half-closed (local) state *)
-    | Closed { reason = ResetByUs _; _ } ->
-      (* From RFC7540§6.9:
+    | Closed _ ->
+      (* From RFC9113§5.1:
+       *   closed: [...] An endpoint can perform this minimal processing for
+       *   all streams that are in the "closed" state.
+       *
+       * As for a closed stream that is no longer tracked (below): whether
+       * the stream is still tracked depends on how many reads ago it was
+       * closed, and the outcome must not.
+       *
+       * From RFC7540§6.9:
        *   A receiver that receives a flow-controlled frame MUST always
        *   account for its contribution against the connection flow-control
        *   window, unless the receiver treats this as a connection error
@@ -739,16 +746,6 @@ let process_data_frame t { Frame.frame_header; _ } bstr =
        * window. *)
       Scheduler.deduct_inflow t.streams payload_len32;
       send_window_update t t.streams payload_len32
-    (* From RFC7540§6.4:
-     *   [...] after sending the RST_STREAM, the sending endpoint MUST be
-     *   prepared to receive and process additional frames sent on the
-     *   stream that might have been sent by the peer prior to the arrival
-     *   of the RST_STREAM.
-     *
-     * Note: after some writer yields / wake ups, we will have stopped
-     * keeping state information for the stream. This functions effectively
-     * as a way of only accepting frames after an RST_STREAM from us up to
-     * a time limit. *)
     | _ ->
       Scheduler.deduct_inflow t.streams payload_len32;
       send_window_update t t.streams payload_len32;
@@ -1088,8 +1085,9 @@ let process_push_promise_frame
      *   unwanted promised stream.
      *
      * The header block is decoded and dropped, and the promised stream is
-     * reset. This is also done when the associated stream is closed and no
-     * longer tracked, as we can't tell whether we reset it. *)
+     * reset. This is done whenever the associated stream is closed, whether
+     * it is still tracked or not, which depends on how many reads ago it was
+     * closed. *)
     let refuse_promise () =
       discard_headers_frame t frame_header headers_block;
       let frame_info = Writer.make_frame_info promised_stream_id in
@@ -1110,7 +1108,7 @@ let process_push_promise_frame
       (match respd.state with
       | Active ((Open _ | HalfClosed _), _) ->
         reserve_stream t frame promised_stream_id headers_block
-      | Closed { reason = ResetByUs _; _ } -> refuse_promise ()
+      | Closed _ -> refuse_promise ()
       | _ -> send_connection_error ())
 
 let ok = Ok ()

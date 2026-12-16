@@ -9,6 +9,13 @@ Unreleased
   window, also once the stream is no longer tracked; a PUSH_PROMISE frame on
   such a stream gets its promised stream reset. No stream-level WINDOW_UPDATE
   is sent for a reset stream when its response body is read
+- h2 (client): frames for a closed stream are handled the same whether the
+  stream is still tracked or not: header blocks are decoded and dropped,
+  the bytes of DATA frames go back to the connection's window, and a
+  PUSH_PROMISE frame gets its promised stream reset. While the stream was
+  tracked, a HEADERS or PUSH_PROMISE frame after its response was a
+  connection error, and a DATA frame called the request's error handler, so
+  the outcome depended on how the server's bytes were split across reads
 
 0.13.0 2024-09-04
 --------------
