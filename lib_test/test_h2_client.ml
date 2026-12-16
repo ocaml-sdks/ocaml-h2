@@ -2981,6 +2981,125 @@ module Client_connection_tests = struct
         [ window_update_frame 6 ]
         t)
 
+  (* Requests on streams 1 and 3. Stream 1 gets its whole response and is
+   * closed; then the server sends more frames for it. The outcome must be the
+   * same whether the closed stream is still tracked or not. *)
+  let with_stream_1_finished ?push_handler ~cleanup f =
+    let t = create_and_handle_preface ?push_handler () in
+    let request = Request.create ~scheme:"http" `GET "/" in
+    let body1_ended = ref false in
+    let body1 =
+      Client_connection.request
+        t
+        request
+        ~flush_headers_immediately:true
+        ~error_handler:(fun _ ->
+          Alcotest.fail "Stream 1's error handler called after its response")
+        ~response_handler:(fun _ body ->
+          Body.Reader.schedule_read
+            body
+            ~on_eof:(fun () -> body1_ended := true)
+            ~on_read:(fun _ ~off:_ ~len:_ -> ()))
+    in
+    Body.Writer.close body1;
+    let responses = ref [] in
+    let _body3 =
+      Client_connection.request
+        t
+        request
+        ~flush_headers_immediately:true
+        ~error_handler:default_error_handler
+        ~response_handler:(fun response body ->
+          responses := (response, body) :: !responses)
+    in
+    let _ = written_frames t in
+    let hpack_encoder = Hpack.Encoder.create 4096 in
+    read_response t hpack_encoder (Response.create `OK);
+    Alcotest.(check bool) "Stream 1's response ended" true !body1_ended;
+    Alcotest.(check bool)
+      "Stream 1 is closed"
+      true
+      (match Scheduler.find t.streams 1l with
+      | Some { Stream.state = Closed { reason = Finished; _ }; _ } -> true
+      | _ -> false);
+    if cleanup
+    then (
+      for _ = 1 to Stream.initial_ttl + 1 do
+        ready_to_read t
+      done;
+      Alcotest.(check bool)
+        "Stream 1 is no longer tracked"
+        true
+        (Scheduler.find t.streams 1l = None));
+    f t hpack_encoder;
+    let response_headers = Headers.of_list [ "x-late", "header" ] in
+    read_response
+      t
+      hpack_encoder
+      ~stream_id:3l
+      ~flags:Flags.(default_flags |> set_end_header)
+      (Response.create ~headers:response_headers `OK);
+    ready_to_read t;
+    match !responses with
+    | [ (response, _body) ] ->
+      Alcotest.(check (list (pair string string)))
+        "Stream 3's response headers are decoded right"
+        [ ":status", "200"; "x-late", "header" ]
+        (Headers.to_list response.Response.headers)
+    | _ -> Alcotest.fail "Expected a response on stream 3"
+
+  let test_late_frames_after_end ~cleanup () =
+    with_stream_1_finished ~cleanup (fun t hpack_encoder ->
+      read_response_body t ~flags:Flags.default_flags "late";
+      ready_to_read t;
+      check_frames
+        "The bytes of the DATA frame go back to the connection's window"
+        [ window_update_frame 4 ]
+        t;
+      let block1 =
+        encode_headers hpack_encoder (Headers.of_list [ "x-late", "header" ])
+      in
+      let block2 =
+        encode_headers hpack_encoder (Headers.of_list [ "x-other", "header" ])
+      in
+      read_frames
+        t
+        [ headers_frame ~end_stream:true ~end_header:false block1
+        ; continuation_frame block2
+        ];
+      ready_to_read t;
+      writer_yielded t)
+
+  let test_push_promise_after_end ~cleanup () =
+    let push_handler _ = Alcotest.fail "Unexpected push" in
+    with_stream_1_finished ~push_handler ~cleanup (fun t hpack_encoder ->
+      let request =
+        Request.create
+          ~scheme:"http"
+          `GET
+          "/pushed"
+          ~headers:
+            (Headers.of_list [ ":authority", "foo.com"; "x-late", "header" ])
+      in
+      let writer = Writer.create 4096 in
+      Writer.write_push_promise
+        writer
+        hpack_encoder
+        (Writer.make_frame_info ~flags:Flags.(set_end_header default_flags) 1l)
+        ~promised_id:2l
+        request;
+      let wire = Faraday.serialize_to_bigstring (Writer.faraday writer) in
+      let len = Bigstringaf.length wire in
+      Alcotest.(check int)
+        "Read the PUSH_PROMISE frame"
+        len
+        (read t wire ~off:0 ~len);
+      ready_to_read t;
+      check_frames
+        "The promised stream is reset"
+        [ rst_stream_frame ~stream_id:2l Error_code.Cancel ]
+        t)
+
   (* The response body is reset after some of it arrived: reading it gives
    * the bytes back to the connection's window, not to the stream's. *)
   let test_read_after_reset () =
@@ -4119,6 +4238,18 @@ module Client_connection_tests = struct
     ; ( "PUSH_PROMISE on a stream reset by the client, no longer tracked"
       , `Quick
       , test_push_promise_after_reset ~cleanup:true )
+    ; ( "late frames on a stream whose response ended"
+      , `Quick
+      , test_late_frames_after_end ~cleanup:false )
+    ; ( "late frames on a stream whose response ended, no longer tracked"
+      , `Quick
+      , test_late_frames_after_end ~cleanup:true )
+    ; ( "PUSH_PROMISE on a stream whose response ended"
+      , `Quick
+      , test_push_promise_after_end ~cleanup:false )
+    ; ( "PUSH_PROMISE on a stream whose response ended, no longer tracked"
+      , `Quick
+      , test_push_promise_after_end ~cleanup:true )
     ; "reading a response body after a reset", `Quick, test_read_after_reset
     ; ( "schedule read when data is already available"
       , `Quick
