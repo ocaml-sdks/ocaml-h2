@@ -367,26 +367,40 @@ let method_path_and_scheme_or_malformed t =
     if valid_request_headers t then `Valid (meth, path, scheme) else `Malformed
   | _ -> `Malformed
 
-let trailers_valid t =
-  let invalid =
-    exists
-      ~f:(fun name value ->
-        (not (valid_field_name name && valid_field_value value))
-        (* From RFC7540§8.1.2:
-         *   [...] header field names MUST be converted to lowercase prior to
-         *   their encoding in HTTP/2. A request or response containing
-         *   uppercase header field names MUST be treated as malformed
-         *   (Section 8.1.2.6). *)
-        || (not (CI.is_lowercase name))
-        ||
-        (* From RFC7540§8.1.2.1:
-         * Pseudo-header fields MUST NOT appear in trailers. Endpoints MUST
-         * treat a request or response that contains undefined or invalid
-         * pseudo-header fields as malformed (Section 8.1.2.6). *)
-        Pseudo.is_pseudo name)
-      t
+(* What makes trailers invalid, if anything: the first invalid field, in
+ * transmission order. *)
+let trailers_error t =
+  let error name value =
+    if Pseudo.is_pseudo name
+    then
+      (* From RFC7540§8.1.2.1:
+       * Pseudo-header fields MUST NOT appear in trailers. Endpoints MUST
+       * treat a request or response that contains undefined or invalid
+       * pseudo-header fields as malformed (Section 8.1.2.6). *)
+      Some "Pseudo-header fields must not appear in trailers"
+    else if not (valid_field_name name)
+    then
+      (* [valid_field_name] also rejects uppercase names. From RFC7540§8.1.2:
+       *   [...] header field names MUST be converted to lowercase prior to
+       *   their encoding in HTTP/2. A request or response containing
+       *   uppercase header field names MUST be treated as malformed
+       *   (Section 8.1.2.6). *)
+      Some "Invalid field name in trailers"
+    else if not (valid_field_value value)
+    then Some "Invalid field value in trailers"
+    else None
   in
-  not invalid
+  let exception Found of string in
+  try
+    iter_hpack
+      ~f:(fun { name; value; _ } ->
+        match error name value with Some e -> raise (Found e) | None -> ())
+      t;
+    None
+  with
+  | Found e -> Some e
+
+let trailers_valid t = trailers_error t = None
 
 let is_valid_h2c_connection connection =
   let values = String.split_on_char ',' connection in

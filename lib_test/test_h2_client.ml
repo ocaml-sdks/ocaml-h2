@@ -1641,6 +1641,67 @@ module Client_connection_tests = struct
         , "accepted" )
       ]
 
+  (* Invalid trailers make the response malformed, and the error says what is
+     wrong with them. *)
+  let test_invalid_trailers () =
+    let trailers_error trailers =
+      let t = create_and_handle_preface () in
+      let request = Request.create ~scheme:"http" `GET "/" in
+      let error = ref None in
+      let request_body =
+        Client_connection.request
+          t
+          request
+          ~flush_headers_immediately:true
+          ~error_handler:(fun e -> error := Some e)
+          ~response_handler:(fun _ _ -> ())
+      in
+      flush_request t;
+      Body.Writer.close request_body;
+      let _, lenv = flush_pending_writes t in
+      report_write_result t (`Ok lenv);
+      let hpack_encoder = Hpack.Encoder.create 4096 in
+      read_response
+        t
+        hpack_encoder
+        ~flags:Flags.(default_flags |> set_end_header)
+        (Response.create `OK);
+      let writer = Writer.create 4096 in
+      let frame_info =
+        Writer.make_frame_info
+          ~flags:Flags.(default_flags |> set_end_stream |> set_end_header)
+          1l
+      in
+      Writer.write_response_trailers
+        writer
+        hpack_encoder
+        frame_info
+        (Headers.of_list trailers);
+      let wire = Faraday.serialize_to_bigstring (Writer.faraday writer) in
+      ignore (read t ~off:0 ~len:(Bigstringaf.length wire) wire : int);
+      match !error with
+      | Some (`Malformed_response m) -> m
+      | Some _ -> "another error"
+      | None -> "accepted"
+    in
+    List.iter
+      (fun (what, trailers, expected) ->
+         Alcotest.(check string) what expected (trailers_error trailers))
+      [ "valid trailers", [ "grpc-status", "0" ], "accepted"
+      ; ( "a pseudo-header field"
+        , [ ":status", "200" ]
+        , "Pseudo-header fields must not appear in trailers" )
+      ; ( "an uppercase name"
+        , [ "Grpc-Status", "0" ]
+        , "Invalid field name in trailers" )
+      ; ( "a name that is not a token"
+        , [ "grpc{status", "0" ]
+        , "Invalid field name in trailers" )
+      ; ( "CR and LF in a value"
+        , [ "grpc-message", "a\r\nb" ]
+        , "Invalid field value in trailers" )
+      ]
+
   (* Headers that RFC9113§8.2 makes malformed: the response handler is not
      called, and the error handler gets [`Malformed_response]. *)
   let test_invalid_response_headers () =
@@ -4268,6 +4329,7 @@ module Client_connection_tests = struct
     ; "content-length", `Quick, test_content_length
     ; "premature remote close with pending bytes", `Quick, test_unexpected_eof
     ; "invalid response headers", `Quick, test_invalid_response_headers
+    ; "invalid trailers", `Quick, test_invalid_trailers
     ; ( "request, server sends RST_STREAM with NO_ERROR"
       , `Quick
       , test_request_rst_stream_no_error )

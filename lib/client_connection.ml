@@ -615,22 +615,26 @@ let handle_headers_block
           respd
           (`Malformed_response "the body is shorter than its content-length")
           ProtocolError
-      else if Headers.trailers_valid headers
-      then (
-        (* Before the trailers handler, which may cancel the request. *)
-        let response_body = Respd.response_body_exn respd in
-        Respd.deliver_trailer_headers respd headers;
-        Body.Reader.close response_body;
-        (* The trailers end the response: the HEADERS frame that carries them
-         * has the END_STREAM flag set (see {!process_trailer_headers}). *)
-        Respd.close_stream respd)
-      else
-        (* From RFC7540§8.1.2.1:
-         *   Pseudo-header fields MUST NOT appear in trailers. Endpoints MUST
-         *   treat a request or response that contains undefined or invalid
-         *   pseudo-header fields as malformed (Section 8.1.2.6). *)
-        let message = "Pseudo-header fields must not appear in trailers" in
-        set_error_and_handle t respd (`Malformed_response message) ProtocolError
+      else (
+        match Headers.trailers_error headers with
+        | None ->
+          (* Before the trailers handler, which may cancel the request. *)
+          let response_body = Respd.response_body_exn respd in
+          Respd.deliver_trailer_headers respd headers;
+          Body.Reader.close response_body;
+          (* The trailers end the response: the HEADERS frame that carries
+           * them has the END_STREAM flag set (see {!process_trailer_headers}). *)
+          Respd.close_stream respd
+        | Some message ->
+          (* From RFC7540§8.1.2.6:
+           *   Malformed requests or responses that are detected MUST be
+           *   treated as a stream error (Section 5.4.2) of type
+           *   PROTOCOL_ERROR. *)
+          set_error_and_handle
+            t
+            respd
+            (`Malformed_response message)
+            ProtocolError)
     (* From RFC7540§4.3:
      *   A decoding error in a header block MUST be treated as a connection
      *   error (Section 5.4.1) of type COMPRESSION_ERROR. *)
