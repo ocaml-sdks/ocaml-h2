@@ -570,6 +570,24 @@ module Server_connection_tests = struct
         v
     | _ -> Alcotest.fail "Expected frame to parse successfully."
 
+  let test_large_settings_values () =
+    (* Serialized as 0xffffffff, the largest value a setting can have. *)
+    let largest = Int32.to_int 0xffff_ffffl in
+    let handled = ref false in
+    let t =
+      create_and_handle_preface
+        ~settings:
+          Settings.[ HeaderTableSize largest; MaxHeaderListSize largest ]
+        (fun reqd ->
+           handled := true;
+           default_request_handler reqd)
+    in
+    read_request t (Request.create ~scheme:"http" `GET "/");
+    Alcotest.(check bool) "Request handled" true !handled;
+    match next_write_operation t with
+    | `Write _ -> ()
+    | _ -> Alcotest.fail "Expected the response to be written"
+
   let test_open_existing_stream () =
     let t = create_and_handle_preface ~error_handler default_request_handler in
     let priority =
@@ -1949,6 +1967,7 @@ module Server_connection_tests = struct
     ; ( "settings that exceeds the maximum allowed"
       , `Quick
       , test_settings_frame_unsigned )
+    ; "settings of 0xffffffff", `Quick, test_large_settings_values
     ; "open existing stream", `Quick, test_open_existing_stream
     ; "dependent stream", `Quick, test_dependent_stream
     ; "server push", `Quick, test_server_push

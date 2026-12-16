@@ -972,6 +972,31 @@ module Client_connection_tests = struct
            | Some (`Malformed_response _) -> true
            | _ -> false))
       [ "2"; "20"; "2000"; "000"; "099"; "abc"; "0x64"; "+20"; "2_0" ]
+  let test_large_settings_values () =
+    (* Serialized as 0xffffffff, the largest value a setting can have. *)
+    let largest = Int32.to_int 0xffff_ffffl in
+    let t =
+      create_and_handle_preface
+        ~settings:
+          Settings.[ HeaderTableSize largest; MaxHeaderListSize largest ]
+        ()
+    in
+    let request = Request.create ~scheme:"http" `GET "/" in
+    let response_received = ref false in
+    let response_handler _response _response_body = response_received := true in
+    let request_body =
+      Client_connection.request
+        t
+        request
+        ~flush_headers_immediately:true
+        ~error_handler:default_error_handler
+        ~response_handler
+    in
+    Body.Writer.close request_body;
+    flush_request t;
+    let hpack_encoder = Hpack.Encoder.create 4096 in
+    read_response t hpack_encoder (Response.create `OK);
+    Alcotest.(check bool) "Response received" true !response_received
 
   let test_stream_transitions_state () =
     let t = create_and_handle_preface () in
@@ -3938,6 +3963,7 @@ module Client_connection_tests = struct
     ; "stream error on idle stream", `Quick, test_stream_error_on_idle_stream
     ; "continuation frame (success)", `Quick, test_continuation_frame
     ; "invalid :status", `Quick, test_invalid_status
+    ; "settings of 0xffffffff", `Quick, test_large_settings_values
     ; ( "stream correctly transitions state"
       , `Quick
       , test_stream_transitions_state )
