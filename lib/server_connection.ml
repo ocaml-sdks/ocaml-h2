@@ -134,6 +134,25 @@ let report_error t = function
          * shutting down. *)
         shutdown t);
       t.did_send_go_away <- true;
+      if error <> Error_code.NoError
+      then
+        (* The streams still open get no more frames: they fail too, or their
+         * request bodies would wait for ever. *)
+        Scheduler.iter
+          ~f:(fun (Scheduler.Stream { descriptor; _ }) ->
+            match descriptor.Stream.state with
+            | Active (Open (FullHeaders | ActiveMessage _), _)
+            | Active (HalfClosed _, _) ->
+              let failure =
+                if error = Error_code.InternalError
+                then `Internal_server_error
+                else `Bad_request
+              in
+              Reqd.report_error descriptor failure error
+            | Idle | Reserved _ | Closed _
+            | Active (Open (WaitingForPeer | PartialHeaders _), _) ->
+              ())
+          t.streams;
       wakeup_writer t)
   | StreamError (stream_id, error) ->
     (match Scheduler.find t.streams stream_id with

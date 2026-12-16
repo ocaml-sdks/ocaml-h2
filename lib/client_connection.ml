@@ -134,7 +134,20 @@ let report_error =
           error;
         t.did_send_go_away <- true;
         if error <> Error_code.NoError
-        then t.error_handler (`Protocol_error (error, data));
+        then (
+          t.error_handler (`Protocol_error (error, data));
+          (* The streams still open get no more frames: they fail too, as on
+           * an unexpected EOF, where they would wait for ever. *)
+          Scheduler.iter
+            ~f:(fun (Stream { descriptor; _ }) ->
+              match descriptor.state with
+              | Idle | Reserved _ | Closed _ -> ()
+              | Active _ ->
+                Respd.report_error
+                  descriptor
+                  (`Protocol_error (error, data))
+                  error)
+            t.streams);
         Writer.flush t.writer (fun _reason ->
           (* XXX: We need to allow lower numbered streams to complete before
            * shutting down. *)

@@ -1,3 +1,11 @@
+Unreleased
+--------------
+
+- h2: a connection error fails the streams still open. They were not told:
+  in the client, their response bodies waited for ever, unless the runtime
+  called `read_eof` afterwards; in the server, their request bodies waited
+  for ever, and the error handler was not called
+
 0.13.0 2024-09-04
 --------------
 

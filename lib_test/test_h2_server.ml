@@ -615,6 +615,33 @@ module Server_connection_tests = struct
   let data_request_handler reqd =
     Reqd.respond_with_string reqd (Response.create `OK) "Some data"
 
+  let test_connection_error_fails_streams () =
+    (* A request whose body has not ended, then a connection error: the request
+     * fails, and its body ends, where it waited for ever. *)
+    let failure = ref None in
+    let body_ended = ref false in
+    let error_handler ?request:_ error handle =
+      failure := Some error;
+      Body.Writer.close (handle Headers.empty)
+    in
+    let request_handler reqd =
+      Body.Reader.schedule_read
+        (Reqd.request_body reqd)
+        ~on_eof:(fun () -> body_ended := true)
+        ~on_read:(fun _ ~off:_ ~len:_ -> ())
+    in
+    let t = create_and_handle_preface ~error_handler request_handler in
+    read_string
+      t
+      (request_to_string ~body:"" (Request.create ~scheme:"http" `POST "/")
+      ^ "\x00\x00\x08\x06\x00\x00\x00\x00\x01"
+      ^ String.make 8 'p');
+    Alcotest.(check bool)
+      "The request failed"
+      true
+      (match !failure with Some `Bad_request -> true | _ -> false);
+    Alcotest.(check bool) "Its body ended" true !body_ended
+
   let test_dependent_stream () =
     let t = create_and_handle_preface ~error_handler data_request_handler in
     let hpack_encoder = Hpack.Encoder.create 4096 in
@@ -1398,6 +1425,9 @@ module Server_connection_tests = struct
       , test_reading_request_body )
     ; "accepting multiple RST_STREAM frames", `Quick, test_rst_stream_frames
     ; "flow control", `Quick, test_flow_control
+    ; ( "a connection error fails the open streams"
+      , `Quick
+      , test_connection_error_fails_streams )
     ; ( "flow control -- can send empty data frame"
       , `Quick
       , test_flow_control_can_send_empty_data_frame )
