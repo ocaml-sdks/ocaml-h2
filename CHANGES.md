@@ -1,3 +1,11 @@
+Unreleased
+--------------
+
+- hpack: a NUL byte in a Huffman-coded string is decoded, where it was
+  dropped: the decoding table marked the transitions that output no
+  symbol with `'\000'`, which is also a symbol. The table now marks them
+  with -1 ([#275](https://github.com/anmonteiro/ocaml-h2/issues/275))
+
 0.13.0 2024-09-04
 --------------
 
