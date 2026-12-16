@@ -119,6 +119,10 @@ Unreleased
   that the connection accepts, `Config.read_buffer_size`: with a value above
   16,384, a peer that kept the default got frames larger than it allows,
   which RFC 9113 §4.2 makes a FRAME_SIZE_ERROR
+- h2: after a connection error, the frames that follow in the bytes already
+  read are not processed (RFC 9113 §5.4.1): the reader closes at once, where
+  it closed once the GOAWAY frame was written. A response, or a request,
+  that came in the same read as the error was processed
 
 0.13.0 2024-09-04
 --------------

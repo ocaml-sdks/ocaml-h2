@@ -2378,6 +2378,43 @@ module Client_connection_tests = struct
          (request_body_frame_sizes
             ~settings:Settings.[ MaxFrameSize 32768 ]
             config))
+  let test_frames_after_connection_error () =
+    (* From RFC7540§5.4.1:
+     *   A connection error is any error that prevents further processing of
+     *   the frame layer or corrupts any connection state.
+     *
+     * A PING on a stream, a connection error, then the response, in the same
+     * read: the response is not processed. *)
+    let t = create_and_handle_preface ~error_handler:(fun _ -> ()) () in
+    let handler_called = ref false in
+    let body =
+      Client_connection.request
+        t
+        (Request.create ~scheme:"http" `GET "/")
+        ~flush_headers_immediately:true
+        ~error_handler:(fun _ -> ())
+        ~response_handler:(fun _ _ -> handler_called := true)
+    in
+    Body.Writer.close body;
+    flush_request t;
+    let writer = Writer.create 4096 in
+    Writer.write_response_headers
+      writer
+      (Hpack.Encoder.create 4096)
+      (Writer.make_frame_info
+         ~flags:Flags.(default_flags |> set_end_stream |> set_end_header)
+         1l)
+      (Response.create `OK);
+    let wire =
+      "\x00\x00\x08\x06\x00\x00\x00\x00\x01"
+      ^ String.make 8 'p'
+      ^ Faraday.serialize_to_string (Writer.faraday writer)
+    in
+    ignore (read t (bs_of_string wire) ~off:0 ~len:(String.length wire) : int);
+    Alcotest.(check bool)
+      "No response after the connection error"
+      false
+      !handler_called
 
   let test_header_buffer_sharing () =
     let t = create_and_handle_preface () in
@@ -3839,6 +3876,9 @@ module Client_connection_tests = struct
       , `Quick
       , test_fragmented_request_body_chunking )
     ; "the server's SETTINGS_MAX_FRAME_SIZE", `Quick, test_peer_max_frame_size
+    ; ( "frames after a connection error, in the same read"
+      , `Quick
+      , test_frames_after_connection_error )
     ; ( "don't flush headers immediately"
       , `Quick
       , test_dont_flush_headers_immediately )

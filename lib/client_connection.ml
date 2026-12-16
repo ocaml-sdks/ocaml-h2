@@ -155,6 +155,14 @@ let report_error =
           ~last_stream_id:t.max_pushed_stream_id
           error;
         t.did_send_go_away <- true;
+        (* From RFC7540§5.4.1:
+         *   A connection error is any error that prevents further processing
+         *   of the frame layer or corrupts any connection state.
+         *
+         * The frames that follow, in the bytes already read, are not
+         * processed: the reader closes now, not once the GOAWAY frame is
+         * written. *)
+        if error <> Error_code.NoError then shutdown_reader t;
         if error <> Error_code.NoError
         then t.error_handler (`Protocol_error (error, data));
         Writer.flush t.writer (fun _reason ->
@@ -1564,6 +1572,9 @@ let create ?(config = Config.default) ?push_handler ~error_handler () =
   and frame_handler r =
     let t = Lazy.force t in
     match r with
+    | _ when Reader.is_closed t.reader ->
+      (* After a connection error: see [report_error]. *)
+      ()
     | Error e -> report_error t e
     | Ok ({ Frame.frame_payload; frame_header } as frame) ->
       (match t.receiving_headers_for_stream with
