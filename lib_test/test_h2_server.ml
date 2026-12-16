@@ -615,6 +615,23 @@ module Server_connection_tests = struct
   let data_request_handler reqd =
     Reqd.respond_with_string reqd (Response.create `OK) "Some data"
 
+  let test_frames_after_connection_error () =
+    (* A PING on a stream, a connection error, then a request, in the same
+     * read: the request is not processed (RFC7540§5.4.1). *)
+    let handler_called = ref false in
+    let t =
+      create_and_handle_preface ~error_handler (fun _ -> handler_called := true)
+    in
+    read_string
+      t
+      ("\x00\x00\x08\x06\x00\x00\x00\x00\x01"
+      ^ String.make 8 'p'
+      ^ request_to_string (Request.create ~scheme:"http" `GET "/"));
+    Alcotest.(check bool)
+      "No request after the connection error"
+      false
+      !handler_called
+
   let test_dependent_stream () =
     let t = create_and_handle_preface ~error_handler data_request_handler in
     let hpack_encoder = Hpack.Encoder.create 4096 in
@@ -1398,6 +1415,9 @@ module Server_connection_tests = struct
       , test_reading_request_body )
     ; "accepting multiple RST_STREAM frames", `Quick, test_rst_stream_frames
     ; "flow control", `Quick, test_flow_control
+    ; ( "frames after a connection error, in the same read"
+      , `Quick
+      , test_frames_after_connection_error )
     ; ( "flow control -- can send empty data frame"
       , `Quick
       , test_flow_control_can_send_empty_data_frame )
