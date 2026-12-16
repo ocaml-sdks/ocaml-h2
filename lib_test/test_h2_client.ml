@@ -2020,6 +2020,36 @@ module Client_connection_tests = struct
       (String.concat "" data_frames);
     report_write_result t (`Ok lenv)
 
+  let test_frames_after_drained_goaway () =
+    (* GOAWAY, which refuses the only stream, then a frame in error, in the same
+     * read: the connection shuts down without an error, as when the frame comes
+     * later. *)
+    let connection_error = ref false in
+    let t =
+      create_and_handle_preface
+        ~error_handler:(fun _ -> connection_error := true)
+        ()
+    in
+    let request_error = ref false in
+    let body =
+      Client_connection.request
+        t
+        (Request.create ~scheme:"http" `GET "/")
+        ~flush_headers_immediately:true
+        ~error_handler:(fun _ -> request_error := true)
+        ~response_handler:(fun _ _ -> ())
+    in
+    Body.Writer.close body;
+    flush_request t;
+    let wire =
+      "\x00\x00\x08\x07\x00\x00\x00\x00\x00"
+      ^ String.make 8 '\x00'
+      ^ "\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    in
+    ignore (read t (bs_of_string wire) ~off:0 ~len:(String.length wire) : int);
+    Alcotest.(check bool) "The request is refused" true !request_error;
+    Alcotest.(check bool) "No connection error" false !connection_error
+
   let test_header_buffer_sharing () =
     let t = create_and_handle_preface () in
     let request1 =
@@ -2302,6 +2332,9 @@ module Client_connection_tests = struct
       , `Quick
       , test_dont_flush_headers_immediately )
     ; "headers blocks don't share buffers", `Quick, test_header_buffer_sharing
+    ; ( "frames after a GOAWAY that left no stream"
+      , `Quick
+      , test_frames_after_drained_goaway )
     ; ( "dont fail if already handling error"
       , `Quick
       , test_request_body_rst_stream_no_double_error )

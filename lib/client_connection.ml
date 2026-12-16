@@ -1312,6 +1312,11 @@ let create ?(config = Config.default) ?push_handler ~error_handler () =
   and frame_handler r =
     let t = Lazy.force t in
     match r with
+    | _ when Option.is_some t.go_away_last_stream_id && t.active_streams = 0 ->
+      (* After the server's GOAWAY, no stream is left: the connection shuts
+       * down, and what follows is not read, whether it came in the same read
+       * as the GOAWAY frame or later. *)
+      ()
     | Error e -> report_error t e
     | Ok ({ Frame.frame_payload; frame_header } as frame) ->
       (match t.receiving_headers_for_stream with
