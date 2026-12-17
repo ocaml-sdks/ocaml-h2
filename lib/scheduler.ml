@@ -532,7 +532,7 @@ module Make (Streamd : StreamDescriptor) = struct
             written, subtree_is_active)
     and traverse : type a. a node -> int * bool =
      fun p_node ->
-      let rec loop remaining_children =
+      let rec loop remaining_children total =
         match PriorityQueue.pop remaining_children with
         | Some ((id, (Stream i as i_node)), remaining_children') ->
           update_t_last p_node i.t;
@@ -548,12 +548,13 @@ module Make (Streamd : StreamDescriptor) = struct
           then
             (* If there's still more to write, put the node back in the tree. *)
             update_t i_node written;
+          let total = total + written in
           if !budget > 0
           then
             (* Check the other children in the priority queue. *)
-            written + loop remaining_children'
-          else written
-        | None -> 0
+            loop remaining_children' total
+          else total
+        | None -> total
       in
       let queue = children p_node in
       match PriorityQueue.is_empty queue with
@@ -561,7 +562,7 @@ module Make (Streamd : StreamDescriptor) = struct
         (* Queue is empty, see line 6 above. *)
         0, false
       | false ->
-        let written = loop queue in
+        let written = loop queue 0 in
         (* The children left in the queue may have more to write. *)
         written, not (PriorityQueue.is_empty (children p_node))
     in
