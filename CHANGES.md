@@ -1,3 +1,11 @@
+Unreleased
+--------------
+
+- h2 (server): hold back the credit for the bytes of a request body read
+  until it reaches half the window, up to 1 MiB, and send it in one
+  WINDOW_UPDATE frame, where each read sent two, one for the connection and
+  one for the stream
+
 0.13.0 2024-09-04
 --------------
 
