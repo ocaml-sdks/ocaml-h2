@@ -161,7 +161,13 @@ let frame_testable =
         formatter
         (t |> frame_to_yojson |> Yojson.Safe.pretty_to_string)
 
-    let equal = ( = )
+    (* A DATA payload is a slice of a larger buffer: compare its bytes. *)
+    let equal a b =
+      match a.Frame.frame_payload, b.Frame.frame_payload with
+      | Frame.Data x, Frame.Data y ->
+        a.frame_header = b.frame_header
+        && String.equal (payload_view_to_string x) (payload_view_to_string y)
+      | _ -> a = b
   end : Alcotest.TESTABLE
     with type t = Frame.t)
 
@@ -196,7 +202,8 @@ let frame_payload_of_json frame_type json =
   match frame_type with
   | Frame.FrameType.Data ->
     let buffer = Json.(json |> member "data" |> to_string |> bs_of_string) in
-    Frame.Data { Httpun_types.IOVec.buffer; off = 0; len = Bigstringaf.length buffer }
+    Frame.Data
+      { Httpun_types.IOVec.buffer; off = 0; len = Bigstringaf.length buffer }
   | Headers ->
     let priority = priority_of_json json in
     let fragment =

@@ -59,6 +59,10 @@ type parse_context =
   ; (* TODO: This should change as new settings frames arrive, but we don't yet
      * resize the read buffer. *)
     max_frame_size : int
+  ; mutable data : Bigstringaf.t
+  ; mutable data_pos : int
+    (* DATA payloads are copied into [data] from [data_pos], see
+     * [copy_data]. *)
   }
 
 let connection_error error_code msg =
@@ -66,6 +70,32 @@ let connection_error error_code msg =
 
 let stream_error error_code stream_id =
   Error Error.(StreamError (stream_id, error_code))
+
+(* The payload of a DATA frame is copied out of the read buffer, which the
+ * runtime reuses. The application may keep a chunk of a body after reading
+ * it, so the bytes are never overwritten: small payloads are copied one after
+ * the other into a buffer of [data_buffer_size] bytes, which is replaced, not
+ * reused, when full. Larger payloads get a buffer of their own. *)
+let data_buffer_size = 0x4000
+
+let copy_data parse_context buffer ~off ~len =
+  let data = parse_context.data in
+  let pos = parse_context.data_pos in
+  if len = 0
+  then { Httpun_types.IOVec.buffer = Bigstringaf.empty; off = 0; len = 0 }
+  else if len <= Bigstringaf.length data - pos
+  then (
+    Bigstringaf.blit buffer ~src_off:off data ~dst_off:pos ~len;
+    parse_context.data_pos <- pos + len;
+    { buffer = data; off = pos; len })
+  else if len >= data_buffer_size
+  then { buffer = Bigstringaf.copy buffer ~off ~len; off = 0; len }
+  else
+    let data = Bigstringaf.create data_buffer_size in
+    Bigstringaf.blit buffer ~src_off:off data ~dst_off:0 ~len;
+    parse_context.data <- data;
+    parse_context.data_pos <- len;
+    { buffer = data; off = 0; len }
 
 let parse_uint24 o1 o2 o3 = (o1 lsl 16) lor (o2 lsl 8) lor o3
 
@@ -144,7 +174,10 @@ let parse_padded_payload { Frame.payload_length; flags; _ } parser =
       parser relevant_length <* advance pad_length
   else parser payload_length
 
-let parse_data_frame ({ Frame.stream_id; payload_length; _ } as frame_header) =
+let parse_data_frame
+      parse_context
+      ({ Frame.stream_id; payload_length; _ } as frame_header)
+  =
   if Stream_identifier.is_connection stream_id
   then
     (* From RFC7540§6.1:
@@ -158,11 +191,8 @@ let parse_data_frame ({ Frame.stream_id; payload_length; _ } as frame_header) =
       "Data frames must be associated with a stream"
   else
     let parse_data length =
-      lift
-        (fun payload -> Ok (Frame.Data payload))
-        (Unsafe.peek length (fun buffer ~off ~len ->
-           { Httpun_types.IOVec.buffer; off; len })
-         <* advance length)
+      Unsafe.take length (fun buffer ~off ~len ->
+        Ok (Frame.Data (copy_data parse_context buffer ~off ~len)))
     in
     parse_padded_payload frame_header parse_data
 
@@ -429,9 +459,9 @@ let parse_unknown_frame typ { Frame.payload_length; _ } =
     (fun bigstring -> Ok (Frame.Unknown (typ, bigstring)))
     (take_bigstring payload_length)
 
-let parse_frame_payload ({ Frame.frame_type; _ } as frame_header) =
+let parse_frame_payload parse_context ({ Frame.frame_type; _ } as frame_header) =
   (match frame_type with
-    | Frame.FrameType.Data -> parse_data_frame frame_header
+    | Frame.FrameType.Data -> parse_data_frame parse_context frame_header
     | Headers -> parse_headers_frame frame_header
     | Priority -> parse_priority_frame frame_header
     | RSTStream -> parse_rst_stream_frame frame_header
@@ -467,7 +497,7 @@ let parse_frame parse_context =
     (function
       | Ok frame_payload -> Ok { Frame.frame_header; frame_payload }
       | Error e -> Error e)
-    (parse_frame_payload frame_header)
+    (parse_frame_payload parse_context frame_header)
 
 (* This is the client connection preface. *)
 let connection_preface =
@@ -522,6 +552,8 @@ module Reader = struct
     ; remaining_bytes_to_skip = 0
     ; did_report_stream_error = false
     ; max_frame_size
+    ; data = Bigstringaf.empty
+    ; data_pos = 0
     }
 
   let settings_preface parse_context =

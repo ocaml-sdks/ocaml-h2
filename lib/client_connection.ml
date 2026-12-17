@@ -644,7 +644,7 @@ let process_data_frame
           let faraday = Body.Reader.unsafe_faraday response_body in
           if not (Faraday.is_closed faraday)
           then (
-            Faraday.write_bigstring faraday ~off ~len buffer;
+            Faraday.schedule_bigstring faraday ~off ~len buffer;
             if end_stream then Body.Reader.close response_body);
           Respd.flush_response_body descriptor;
           if end_stream && not (Respd.requires_output descriptor)

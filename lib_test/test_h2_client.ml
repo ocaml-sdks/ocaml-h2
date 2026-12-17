@@ -1233,6 +1233,88 @@ module Client_connection_tests = struct
       true
       !body_eof_called
 
+  (* Sends a GET request and reads the response's HEADERS; [on_read] gets the
+     body's reads. *)
+  let request_with_body_reader t ~on_read =
+    let request = Request.create ~scheme:"http" `GET "/" in
+    let response_body = ref None in
+    let response_handler _response body =
+      response_body := Some body;
+      Body.Reader.schedule_read body ~on_eof:ignore ~on_read
+    in
+    let request_body =
+      Client_connection.request
+        t
+        request
+        ~flush_headers_immediately:true
+        ~error_handler:default_error_handler
+        ~response_handler
+    in
+    Body.Writer.close request_body;
+    flush_request t;
+    let hpack_encoder = Hpack.Encoder.create 4096 in
+    read_response
+      t
+      hpack_encoder
+      ~flags:Flags.(default_flags |> set_end_header)
+      (Response.create `OK);
+    Option.get !response_body
+
+  let test_kept_response_body_chunk () =
+    let t = create_and_handle_preface () in
+    let kept = ref None in
+    let body =
+      request_with_body_reader t ~on_read:(fun bs ~off ~len ->
+        kept := Some (bs, off, len))
+    in
+    read_response_body t "foo" ~flags:Flags.default_flags;
+    (* The application keeps the chunk and reads again later, after more of the
+       body has come. *)
+    read_response_body t "bar";
+    let bs, off, len = Option.get !kept in
+    Alcotest.(check string)
+      "The chunk kept is intact"
+      "foo"
+      (Bigstringaf.substring bs ~off ~len);
+    let second = ref "" in
+    Body.Reader.schedule_read body ~on_eof:ignore ~on_read:(fun bs ~off ~len ->
+      second := Bigstringaf.substring bs ~off ~len);
+    Alcotest.(check string) "Second chunk" "bar" !second
+
+  let test_padded_data_split () =
+    let t = create_and_handle_preface () in
+    let chunks = ref [] in
+    let body = ref None in
+    let rec on_read bs ~off ~len =
+      chunks := Bigstringaf.substring bs ~off ~len :: !chunks;
+      Body.Reader.schedule_read (Option.get !body) ~on_eof:ignore ~on_read
+    in
+    body := Some (request_with_body_reader t ~on_read);
+    let padding = Bigstringaf.of_string ~off:0 ~len:8 "PPPPPPPP" in
+    let writer = Writer.create 4096 in
+    let frame_info =
+      Writer.make_frame_info
+        ~flags:Flags.(default_flags |> set_end_stream)
+        ~padding
+        1l
+    in
+    Writer.write_data writer frame_info "foo";
+    let wire = Faraday.serialize_to_string (Writer.faraday writer) in
+    let wire_len = String.length wire in
+    (* The first read has the payload but not all of the padding: at most the
+       frame header is consumed. The runtime then hands the rest over again, in
+       another buffer, and reuses the first one. *)
+    let first = bs_of_string (String.sub wire 0 (wire_len - 2)) in
+    let consumed = read t first ~off:0 ~len:(wire_len - 2) in
+    Alcotest.(check bool) "The payload is not consumed" true (consumed <= 9);
+    for i = 0 to Bigstringaf.length first - 1 do
+      Bigstringaf.set first i 'X'
+    done;
+    let rest = wire_len - consumed in
+    let read_rest = read t (bs_of_string wire) ~off:consumed ~len:rest in
+    Alcotest.(check int) "The rest of the frame is read" rest read_rest;
+    Alcotest.(check (list string)) "Body" [ "foo" ] (List.rev !chunks)
+
   let test_flow_control () =
     let t = create_and_handle_preface () in
     let request = Request.create ~scheme:"http" `GET "/" in
@@ -1631,6 +1713,12 @@ module Client_connection_tests = struct
     ; ( "reading the response body as it arrives"
       , `Quick
       , test_reading_response_body )
+    ; ( "a chunk of the response body kept after its read"
+      , `Quick
+      , test_kept_response_body_chunk )
+    ; ( "padded DATA frame, its padding in a later read"
+      , `Quick
+      , test_padded_data_split )
     ; "flow control", `Quick, test_flow_control
     ; ( "flow control -- can send empty data frame"
       , `Quick

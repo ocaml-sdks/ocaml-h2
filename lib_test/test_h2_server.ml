@@ -1056,8 +1056,8 @@ module Server_connection_tests = struct
           ; frame_type = Data
           }
       ; frame_payload =
-          let buffer = Bigstringaf.of_string ~off:0 ~len:3 "foo" in
-          Frame.Data { Httpun_types.IOVec.buffer; off = 0; len = 3 }
+          (let buffer = Bigstringaf.of_string ~off:0 ~len:3 "foo" in
+           Frame.Data { Httpun_types.IOVec.buffer; off = 0; len = 3 })
       }
     in
     read_frames t [ data_frame ];
@@ -1098,8 +1098,8 @@ module Server_connection_tests = struct
           ; frame_type = Data
           }
       ; frame_payload =
-          let buffer = Bigstringaf.of_string ~off:0 ~len:3 "foo" in
-          Frame.Data { Httpun_types.IOVec.buffer; off = 0; len = 3 }
+          (let buffer = Bigstringaf.of_string ~off:0 ~len:3 "foo" in
+           Frame.Data { Httpun_types.IOVec.buffer; off = 0; len = 3 })
       }
     in
     let rst_stream =
@@ -1141,8 +1141,8 @@ module Server_connection_tests = struct
           ; frame_type = Data
           }
       ; frame_payload =
-          let buffer = Bigstringaf.of_string ~off:0 ~len:3 "foo" in
-          Frame.Data { Httpun_types.IOVec.buffer; off = 0; len = 3 }
+          (let buffer = Bigstringaf.of_string ~off:0 ~len:3 "foo" in
+           Frame.Data { Httpun_types.IOVec.buffer; off = 0; len = 3 })
       }
     in
     read_frames t [ data_frame ];
@@ -1188,8 +1188,8 @@ module Server_connection_tests = struct
           ; frame_type = Data
           }
       ; frame_payload =
-          let buffer = Bigstringaf.of_string ~off:0 ~len:3 "foo" in
-          Frame.Data { Httpun_types.IOVec.buffer; off = 0; len = 3 }
+          (let buffer = Bigstringaf.of_string ~off:0 ~len:3 "foo" in
+           Frame.Data { Httpun_types.IOVec.buffer; off = 0; len = 3 })
       }
     in
     read_frames t [ data_frame ];

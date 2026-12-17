@@ -1,3 +1,15 @@
+Unreleased
+--------------
+
+- h2: the payload of a DATA frame is copied once, into a buffer of the
+  connection that holds the payloads of many small frames, where each frame
+  had a bigstring of its own (builds on
+  [#270](https://github.com/anmonteiro/ocaml-h2/pull/270)). A chunk of a body
+  stays valid after its read, and a padded frame whose padding comes in a
+  later read is read correctly. The shared buffer outlives minor
+  collections, so it makes for more major collections: 138 to 199 per
+  200,000 unary calls in memory
+
 0.13.0 2024-09-04
 --------------
 
