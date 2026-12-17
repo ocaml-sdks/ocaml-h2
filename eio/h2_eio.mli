@@ -60,6 +60,7 @@ module Client : sig
   val request :
      t
     -> ?flush_headers_immediately:bool
+    -> ?end_stream:bool
     -> ?trailers_handler:H2.Client_connection.trailers_handler
     -> H2.Request.t
     -> error_handler:H2.Client_connection.error_handler

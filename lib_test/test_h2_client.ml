@@ -4781,6 +4781,370 @@ module Client_connection_tests = struct
       0
       (scheduler_queue_size t)
 
+  let frame_types frames =
+    List.map
+      (fun Frame.{ frame_header = { frame_type; _ }; _ } ->
+         Frame.FrameType.serialize frame_type)
+      frames
+
+  let test_request_end_stream () =
+    let t = create_and_handle_preface () in
+    let request = Request.create ~scheme:"http" `GET "/" in
+    let response_handler _response _response_body = () in
+    let request_body =
+      Client_connection.request
+        t
+        request
+        ~end_stream:true
+        ~error_handler:default_error_handler
+        ~response_handler
+    in
+    (* The HEADERS frame goes out although `~flush_headers_immediately` is
+       false. *)
+    let frames, lenv = flush_pending_writes t in
+    Alcotest.(check (list int))
+      "A single HEADERS frame"
+      (List.map Frame.FrameType.serialize Frame.FrameType.[ Headers ])
+      (frame_types frames);
+    let frame = List.hd frames in
+    Alcotest.(check bool)
+      "The HEADERS frame has the END_STREAM flag set"
+      true
+      (Flags.test_end_stream frame.frame_header.flags);
+    Alcotest.(check bool)
+      "The HEADERS frame has the END_HEADERS flag set"
+      true
+      (Flags.test_end_header frame.frame_header.flags);
+    report_write_result t (`Ok lenv);
+    writer_yielded t;
+    let stream = opt_exn (Scheduler.find t.streams 1l) in
+    Alcotest.(check bool)
+      "Stream is in the half-closed (local) state"
+      true
+      (match stream.Stream.state with
+      | Active (HalfClosed _, _) -> true
+      | _ -> false);
+    Alcotest.(check bool)
+      "Request body is closed"
+      true
+      (Body.Writer.is_closed request_body);
+    (* Writing to, flushing and closing the request body do nothing. *)
+    Body.Writer.write_string request_body "hello";
+    let flushed = ref false in
+    Body.Writer.flush request_body (fun _ -> flushed := true);
+    Body.Writer.close request_body;
+    Alcotest.(check bool) "Flush callback called" true !flushed;
+    writer_yielded t
+
+  let test_request_end_stream_after_yield () =
+    let t = create_and_handle_preface () in
+    let response_handler _response _response_body = () in
+    let _request_body1 : Body.Writer.t =
+      Client_connection.request
+        t
+        (Request.create ~scheme:"http" `POST "/")
+        ~flush_headers_immediately:false
+        ~error_handler:default_error_handler
+        ~response_handler
+    in
+    (* The writer yields after the first request, until its body is written to.
+       The second request has no body to wake it up. *)
+    let _request_body3 : Body.Writer.t =
+      Client_connection.request
+        t
+        (Request.create ~scheme:"http" `GET "/")
+        ~end_stream:true
+        ~error_handler:default_error_handler
+        ~response_handler
+    in
+    let frames, lenv = flush_pending_writes t in
+    Alcotest.(check (list (pair int (pair int32 bool))))
+      "The HEADERS frames of both requests, END_STREAM on the second one"
+      [ Frame.FrameType.serialize Headers, (1l, false)
+      ; Frame.FrameType.serialize Headers, (3l, true)
+      ]
+      (List.map
+         (fun Frame.{ frame_header = { frame_type; stream_id; flags; _ }; _ } ->
+            ( Frame.FrameType.serialize frame_type
+            , (stream_id, Flags.test_end_stream flags) ))
+         frames);
+    report_write_result t (`Ok lenv);
+    writer_yielded t
+
+  let test_request_end_stream_continuation () =
+    let t = create_and_handle_preface () in
+    let request =
+      Request.create
+        ~scheme:"http"
+        ~headers:
+          (Headers.of_list
+             [ "x-large", String.init 40_000 (fun i -> Char.chr (i mod 256)) ])
+        `GET
+        "/"
+    in
+    let response_handler _response _response_body = () in
+    let _request_body : Body.Writer.t =
+      Client_connection.request
+        t
+        request
+        ~end_stream:true
+        ~error_handler:default_error_handler
+        ~response_handler
+    in
+    let frames, lenv = flush_pending_writes t in
+    Alcotest.(check (list int))
+      "A HEADERS frame and CONTINUATION frames"
+      (List.map
+         Frame.FrameType.serialize
+         Frame.FrameType.[ Headers; Continuation; Continuation ])
+      (frame_types frames);
+    Alcotest.(check (list (pair bool bool)))
+      "END_STREAM on the HEADERS frame, END_HEADERS on the last frame"
+      [ true, false; false, false; false, true ]
+      (List.map
+         (fun Frame.{ frame_header = { flags; _ }; _ } ->
+            Flags.test_end_stream flags, Flags.test_end_header flags)
+         frames);
+    report_write_result t (`Ok lenv);
+    writer_yielded t
+
+  let test_request_end_stream_exchange () =
+    let t = create_and_handle_preface () in
+    let request = Request.create ~scheme:"http" `GET "/" in
+    let response_status = ref None in
+    let body = Buffer.create 8 in
+    let body_eof = ref false in
+    let trailers = ref None in
+    let response_handler response response_body =
+      response_status := Some response.Response.status;
+      let rec read () =
+        Body.Reader.schedule_read
+          response_body
+          ~on_eof:(fun () -> body_eof := true)
+          ~on_read:(fun bs ~off ~len ->
+            Buffer.add_string body (Bigstringaf.substring bs ~off ~len);
+            read ())
+      in
+      read ()
+    in
+    let _request_body : Body.Writer.t =
+      Client_connection.request
+        t
+        request
+        ~end_stream:true
+        ~trailers_handler:(fun headers -> trailers := Some headers)
+        ~error_handler:default_error_handler
+        ~response_handler
+    in
+    flush_request t;
+    let stream = opt_exn (Scheduler.find t.streams 1l) in
+    let hpack_encoder = Hpack.Encoder.create 4096 in
+    read_response
+      t
+      hpack_encoder
+      ~flags:Flags.(default_flags |> set_end_header)
+      (Response.create `OK);
+    read_response_body t "foo" ~flags:Flags.default_flags;
+    let writer = Writer.create 4096 in
+    Writer.write_response_trailers
+      writer
+      hpack_encoder
+      (Writer.make_frame_info
+         ~flags:Flags.(default_flags |> set_end_stream |> set_end_header)
+         1l)
+      (Headers.of_list [ "foo", "bar" ]);
+    let trailers_wire =
+      Faraday.serialize_to_bigstring (Writer.faraday writer)
+    in
+    let trailers_length = Bigstringaf.length trailers_wire in
+    Alcotest.(check int)
+      "Read the entire HEADERS frame of the trailers"
+      trailers_length
+      (read t ~off:0 ~len:trailers_length trailers_wire);
+    Alcotest.(check (option int))
+      "Response handler called"
+      (Some 200)
+      (Option.map Status.to_code !response_status);
+    Alcotest.(check string) "Response body read" "foo" (Buffer.contents body);
+    Alcotest.(check bool) "Response body EOF" true !body_eof;
+    Alcotest.(check (option (list (pair string string))))
+      "Trailers handler called"
+      (Some [ "foo", "bar" ])
+      (Option.map Headers.to_list !trailers);
+    Alcotest.(check bool)
+      "Stream is closed"
+      true
+      (match stream.Stream.state with Closed _ -> true | _ -> false);
+    (* At most WINDOW_UPDATE frames go out, for the response body. *)
+    match next_write_operation t with
+    | `Write iovecs ->
+      let frames = parse_frames (Write_operation.iovecs_to_string iovecs) in
+      Alcotest.(check (list int))
+        "Only WINDOW_UPDATE frames"
+        (List.map (fun _ -> Frame.FrameType.serialize WindowUpdate) frames)
+        (frame_types frames);
+      report_write_result t (`Ok (IOVec.lengthv iovecs));
+      writer_yielded t
+    | `Yield -> ()
+    | `Close _ -> Alcotest.fail "Didn't expect the writer to close"
+
+  let test_request_end_stream_rst_stream () =
+    let t = create_and_handle_preface () in
+    let request = Request.create ~scheme:"http" `GET "/" in
+    let response_handler _response _response_body =
+      Alcotest.fail "Didn't expect the response handler to be called"
+    in
+    let error = ref None in
+    let error_handler e = error := Some e in
+    let request_body =
+      Client_connection.request
+        t
+        request
+        ~end_stream:true
+        ~error_handler
+        ~response_handler
+    in
+    flush_request t;
+    let stream = opt_exn (Scheduler.find t.streams 1l) in
+    read_frames
+      t
+      [ { Frame.frame_header =
+            { payload_length = 0
+            ; stream_id = 1l
+            ; flags = Flags.default_flags
+            ; frame_type = RSTStream
+            }
+        ; frame_payload = Frame.RSTStream Error_code.RefusedStream
+        }
+      ];
+    Alcotest.(check bool)
+      "Stream level error handler called"
+      true
+      (match !error with
+      | Some (`Protocol_error (Error_code.RefusedStream, _)) -> true
+      | _ -> false);
+    Alcotest.(check bool)
+      "Stream is closed"
+      true
+      (match stream.Stream.state with Closed _ -> true | _ -> false);
+    Body.Writer.close request_body;
+    Alcotest.(check write_operation)
+      "Writer yields, i.e. no RST_STREAM or DATA frame"
+      `Yield
+      (next_write_operation t)
+
+  let test_request_no_end_stream_by_default () =
+    let t = create_and_handle_preface () in
+    let request = Request.create ~scheme:"http" `GET "/" in
+    let response_handler _response _response_body = () in
+    let request_body =
+      Client_connection.request
+        t
+        request
+        ~flush_headers_immediately:true
+        ~error_handler:default_error_handler
+        ~response_handler
+    in
+    let frames, lenv = flush_pending_writes t in
+    Alcotest.(check (list int))
+      "A single HEADERS frame"
+      (List.map Frame.FrameType.serialize Frame.FrameType.[ Headers ])
+      (frame_types frames);
+    Alcotest.(check bool)
+      "The HEADERS frame doesn't have the END_STREAM flag set"
+      false
+      (Flags.test_end_stream (List.hd frames).frame_header.flags);
+    report_write_result t (`Ok lenv);
+    writer_yielded t;
+    let stream = opt_exn (Scheduler.find t.streams 1l) in
+    Alcotest.(check bool) "Stream is open" true (Stream.is_open stream);
+    Body.Writer.close request_body;
+    let frames, lenv = flush_pending_writes t in
+    Alcotest.(check (list int))
+      "An empty DATA frame ends the stream"
+      (List.map Frame.FrameType.serialize Frame.FrameType.[ Data ])
+      (frame_types frames);
+    Alcotest.(check bool)
+      "The DATA frame has the END_STREAM flag set"
+      true
+      (Flags.test_end_stream (List.hd frames).frame_header.flags);
+    report_write_result t (`Ok lenv);
+    Alcotest.(check bool)
+      "Stream is in the half-closed (local) state"
+      false
+      (Stream.is_open stream)
+
+  let test_request_end_stream_cancel () =
+    let t = create_and_handle_preface () in
+    let request = Request.create ~scheme:"http" `GET "/" in
+    let body =
+      Client_connection.request
+        t
+        request
+        ~end_stream:true
+        ~error_handler:default_error_handler
+        ~response_handler:(fun _ _ ->
+          Alcotest.fail "Didn't expect the response handler to be called")
+    in
+    Alcotest.(check int) "One active stream" 1 t.active_streams;
+    check_frames
+      "The HEADERS frame ends the stream"
+      [ Printf.sprintf "%d on 1 END_STREAM" (Frame.FrameType.serialize Headers)
+      ]
+      t;
+    cancel_request t body;
+    check_frames
+      "RST_STREAM CANCEL on stream 1, and no DATA"
+      [ rst_stream_frame Error_code.Cancel ]
+      t;
+    writer_yielded t;
+    check_reset_by_us t;
+    Alcotest.(check int) "No active stream" 0 t.active_streams;
+    (* A second call does nothing. *)
+    cancel_request t body;
+    writer_yielded t
+
+  let test_request_end_stream_goaway () =
+    let t = create_and_handle_preface () in
+    let get () =
+      let errors = ref []
+      and responses = ref 0 in
+      let _body : Body.Writer.t =
+        Client_connection.request
+          t
+          (Request.create ~scheme:"http" `GET "/")
+          ~end_stream:true
+          ~error_handler:(fun e -> errors := e :: !errors)
+          ~response_handler:(fun _ _ -> incr responses)
+      in
+      errors, responses
+    in
+    let errors1, responses1 = get () in
+    let errors3, responses3 = get () in
+    check_frames
+      "The HEADERS frames end their streams"
+      [ Printf.sprintf "%d on 1 END_STREAM" (Frame.FrameType.serialize Headers)
+      ; Printf.sprintf "%d on 3 END_STREAM" (Frame.FrameType.serialize Headers)
+      ]
+      t;
+    read_frames t [ goaway_frame 1l Error_code.NoError ];
+    Alcotest.(check (list error_testable))
+      "Stream 3 was not processed"
+      [ refused ]
+      !errors3;
+    Alcotest.(check int) "No response on stream 3" 0 !responses3;
+    writer_yielded t;
+    let hpack_encoder = Hpack.Encoder.create 4096 in
+    read_response t hpack_encoder (Response.create `OK);
+    Alcotest.(check int) "Stream 1's response" 1 !responses1;
+    Alcotest.(check (list error_testable)) "Stream 1 completed" [] !errors1;
+    check_frames
+      "The connection shuts down"
+      [ goaway_frame_written 0l Error_code.NoError ]
+      t;
+    writer_closed t;
+    reader_closed t
+
   let suite =
     [ "initial reader state", `Quick, test_initial_reader_state
     ; "set up client connection", `Quick, test_set_up_connection
@@ -5017,6 +5381,28 @@ module Client_connection_tests = struct
     ; ( "trailers in a CONTINUATION frame, empty HEADERS fragment"
       , `Quick
       , test_trailers_empty_fragment )
+    ; "request with END_STREAM on HEADERS", `Quick, test_request_end_stream
+    ; ( "request with END_STREAM on HEADERS after a request that yields"
+      , `Quick
+      , test_request_end_stream_after_yield )
+    ; ( "request with END_STREAM on HEADERS and CONTINUATION frames"
+      , `Quick
+      , test_request_end_stream_continuation )
+    ; ( "request with END_STREAM on HEADERS, full exchange"
+      , `Quick
+      , test_request_end_stream_exchange )
+    ; ( "request with END_STREAM on HEADERS, server sends RST_STREAM"
+      , `Quick
+      , test_request_end_stream_rst_stream )
+    ; ( "request without END_STREAM on HEADERS by default"
+      , `Quick
+      , test_request_no_end_stream_by_default )
+    ; ( "request with END_STREAM on HEADERS, cancelled"
+      , `Quick
+      , test_request_end_stream_cancel )
+    ; ( "request with END_STREAM on HEADERS, GOAWAY"
+      , `Quick
+      , test_request_end_stream_goaway )
     ]
 end
 

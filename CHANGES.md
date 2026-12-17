@@ -223,6 +223,11 @@ Unreleased
   tracked, a HEADERS or PUSH_PROMISE frame after its response was a
   connection error, and a DATA frame called the request's error handler, so
   the outcome depended on how the server's bytes were split across reads
+- h2: `Client_connection.request` takes an optional `~end_stream` argument.
+  With `~end_stream:true`, the request has no body: its HEADERS frame carries
+  the END_STREAM flag, rather than an empty DATA frame ending the stream once
+  the request body is closed. Some servers, such as lighttpd, reject a GET
+  request ended by a DATA frame.
 
 0.13.0 2024-09-04
 --------------
