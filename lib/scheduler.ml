@@ -449,8 +449,15 @@ module Make (Streamd : StreamDescriptor) = struct
    * 11     update t[i] and push it into queue again
    * 12
    * 13 schedule(0)
-   *)
+   *
+   * Unlike the algorithm above, the walk does not stop at the first stream
+   * that writes: it goes on with the streams after it in the queue, each
+   * visited once, until [write_budget] bytes are written, so that several
+   * streams go out in one write operation. *)
+  let write_budget = 0x10000
+
   let flush t max_seen_ids =
+    let budget = ref write_budget in
     let rec schedule : type a. a node -> int * bool = function
       | Connection _ as p_node ->
         (* The root can never send data. *)
@@ -458,12 +465,14 @@ module Make (Streamd : StreamDescriptor) = struct
       | Stream ({ descriptor; _ } as stream) as p_node ->
         let written =
           if Streamd.requires_output descriptor
-          then
+          then (
             (* In this branch, flow-control has no bearing on activity, otherwise
              * a flow-controlled stream would be considered inactive (because it
              * can't make progress at the moment) and removed from the priority
              * tree altogether. *)
-            write t p_node
+            let written = write t p_node in
+            budget := !budget - written;
+            written)
           else 0
         in
         if written > 0
@@ -490,7 +499,7 @@ module Make (Streamd : StreamDescriptor) = struct
             written, subtree_is_active)
     and traverse : type a. a node -> int * bool =
      fun p_node ->
-      let rec loop remaining_children =
+      let rec loop remaining_children total =
         match PriorityQueue.pop remaining_children with
         | Some ((id, (Stream i as i_node)), remaining_children') ->
           update_t_last p_node i.t;
@@ -503,26 +512,27 @@ module Make (Streamd : StreamDescriptor) = struct
              * away. *)
             remove_child p_node id);
 
-          (match written with
-          | 0 ->
-            (* If this subtree didn't write anything, check the other children
-               in the priority queue. *)
-            loop remaining_children'
-          | written ->
+          if written > 0 && subtree_is_active
+          then
             (* If there's still more to write, put the node back in the tree. *)
-            if subtree_is_active then update_t i_node written;
-            written, subtree_is_active)
-        | None ->
-          (* No data written, but queue was not originally empty.
-           * Therefore, we can't determine the subtree is inactive. *)
-          0, true
+            update_t i_node written;
+          let total = total + written in
+          if !budget > 0
+          then
+            (* Check the other children in the priority queue. *)
+            loop remaining_children' total
+          else total
+        | None -> total
       in
-      let children = children p_node in
-      match PriorityQueue.is_empty children with
+      let queue = children p_node in
+      match PriorityQueue.is_empty queue with
       | true ->
         (* Queue is empty, see line 6 above. *)
         0, false
-      | false -> loop children
+      | false ->
+        let written = loop queue 0 in
+        (* The children left in the queue may have more to write. *)
+        written, not (PriorityQueue.is_empty (children p_node))
     in
 
     ignore (schedule t);
