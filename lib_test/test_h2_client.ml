@@ -1602,9 +1602,13 @@ module Client_connection_tests = struct
 
   let data_type = Frame.FrameType.(serialize Data)
 
+  (* The scheduler's queue at the root: its priority queue, or, until a
+   * stream has a priority of its own, its [ready] queue. *)
   let scheduler_queue_size t =
     let (Scheduler.Connection root) = t.streams in
-    Scheduler.PriorityQueue.size root.children
+    if root.prioritized
+    then Scheduler.PriorityQueue.size root.children
+    else Queue.length root.ready
 
   (* Streams with nothing to send are taken out of the scheduler's queue, and
    * put back when they write. A stream with data goes out whatever the
@@ -1723,6 +1727,62 @@ module Client_connection_tests = struct
          frames);
     writer_yielded t
 
+  (* Until a stream has a priority of its own, the streams with something
+   * to send wait in a plain queue. When a PRIORITY frame comes, they move to
+   * the priority tree, and all of them still write. *)
+  let test_streams_waiting_when_priorities_start () =
+    let t = create_and_handle_preface () in
+    let request = Request.create ~scheme:"http" `POST "/" in
+    let bodies =
+      List.init 3 (fun _ ->
+        Client_connection.request
+          t
+          request
+          ~flush_headers_immediately:true
+          ~error_handler:default_error_handler
+          ~response_handler:(fun _ _ -> ()))
+    in
+    flush_request t;
+    writer_yielded t;
+    List.iter (fun body -> Body.Writer.write_string body "hello") bodies;
+    Alcotest.(check int)
+      "The three streams are in the queue"
+      3
+      (scheduler_queue_size t);
+    read_frames
+      t
+      [ { Frame.frame_header =
+            { payload_length = 0
+            ; stream_id = 5l
+            ; flags = Flags.default_flags
+            ; frame_type = Priority
+            }
+        ; frame_payload =
+            Frame.Priority
+              { Priority.stream_dependency = 1l; exclusive = true; weight = 32 }
+        }
+      ];
+    let (Scheduler.Connection root) = t.streams in
+    Alcotest.(check bool) "The priority tree is used" true root.prioritized;
+    let rec write_all acc =
+      match next_write_operation t with
+      | `Write iovecs ->
+        let frames = parse_frames (Write_operation.iovecs_to_string iovecs) in
+        report_write_result t (`Ok (IOVec.lengthv iovecs));
+        write_all (acc @ stream_frames frames)
+      | `Yield -> acc
+      | `Close _ -> Alcotest.fail "Expected a write operation"
+    in
+    Alcotest.check
+      stream_frames_t
+      "DATA for each stream"
+      [ data_type, 1l, false; data_type, 3l, false; data_type, 5l, false ]
+      (List.sort compare (write_all []));
+    Alcotest.(check int)
+      "No stream left in the queue"
+      0
+      (scheduler_queue_size t)
+
   let suite =
     [ "initial reader state", `Quick, test_initial_reader_state
     ; "set up client connection", `Quick, test_set_up_connection
@@ -1793,6 +1853,9 @@ module Client_connection_tests = struct
     ; ( "stream blocked by flow control"
       , `Quick
       , test_stream_blocked_by_flow_control )
+    ; ( "streams waiting when priorities start"
+      , `Quick
+      , test_streams_waiting_when_priorities_start )
     ]
 end
 

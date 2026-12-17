@@ -84,6 +84,12 @@ module Make (Streamd : StreamDescriptor) = struct
           { all_streams : stream StreamsTbl.t
           ; mutable t_last : int
           ; mutable children : PriorityQueue.t
+          ; (* Whether a stream ever had a priority other than the default
+             * one. Until then, every stream depends on the root with the
+             * same weight, and the streams with something to send wait in
+             * [ready], served in turn, instead of [children]. *)
+            mutable prioritized : bool
+          ; ready : stream Queue.t
           ; (* Connection-level flow control window.
              * outbound flow control, what we're allowed to send.
              *
@@ -105,6 +111,8 @@ module Make (Streamd : StreamDescriptor) = struct
           ; mutable priority : Priority.t
           ; mutable parent : parent
           ; mutable children : PriorityQueue.t
+          ; (* Whether the stream is in the root's [ready] queue. *)
+            mutable queued : bool
           ; (* Stream-level flow control window. See connection-level above.
              *
              * From RFC7540§6.9.1:
@@ -148,6 +156,8 @@ module Make (Streamd : StreamDescriptor) = struct
     Connection
       { t_last = 0
       ; children = PriorityQueue.empty
+      ; prioritized = false
+      ; ready = Queue.create ()
       ; all_streams = StreamsTbl.create ~random:true capacity
       ; flow = Settings.WindowSize.default_initial_window_size
       ; inflow = Settings.WindowSize.default_initial_window_size
@@ -174,6 +184,7 @@ module Make (Streamd : StreamDescriptor) = struct
         priority = Priority.default_priority
       ; parent
       ; children = PriorityQueue.empty
+      ; queued = false
       ; flow = initial_send_window_size
       ; inflow = initial_recv_window_size
       }
@@ -269,13 +280,37 @@ module Make (Streamd : StreamDescriptor) = struct
 
   (* Puts a stream back in its parent's queue, and its parent in its own
    * parent's queue, up to the root, so that the next [flush] visits it. A
-   * stream that is in the queue already keeps its place. *)
+   * stream that is in the queue already keeps its place. Without
+   * priorities, the queue is the root's [ready]. *)
   let rec activate : type a. a node -> unit = function
     | Connection _ -> ()
-    | Stream { descriptor; parent = Parent parent; _ } as node ->
-      let id = Streamd.id descriptor in
-      if not (PriorityQueue.mem id (children parent)) then update_t node 0;
-      activate parent
+    | Stream ({ descriptor; parent = Parent parent; _ } as stream) as node ->
+      (match parent with
+      | Connection { prioritized = false; ready; _ } ->
+        if not stream.queued
+        then (
+          stream.queued <- true;
+          Queue.add node ready)
+      | _ ->
+        let id = Streamd.id descriptor in
+        if not (PriorityQueue.mem id (children parent)) then update_t node 0;
+        activate parent)
+
+  (* Called when a stream gets a priority other than the default one: from
+   * then on, the priority tree is used. The streams waiting in [ready] move
+   * to the root's priority queue. *)
+  let use_priorities (Connection root) =
+    if not root.prioritized
+    then (
+      root.prioritized <- true;
+      Queue.iter
+        (fun (Stream stream as node) ->
+           stream.queued <- false;
+           update_t node 0)
+        root.ready;
+      Queue.clear root.ready)
+
+  let prioritized (Connection root) = root.prioritized
 
   let reprioritize_stream (Connection root as t) ~priority stream_node =
     let (Stream stream) = stream_node in
@@ -305,6 +340,7 @@ module Make (Streamd : StreamDescriptor) = struct
     (* bail early if trying to set the same priority *)
     if not (Priority.equal stream.priority new_priority)
     then (
+      use_priorities t;
       let { Priority.stream_dependency; exclusive; _ } = new_priority in
       let (Parent current_parent_node) = stream.parent in
       let current_parent_id = stream_id current_parent_node in
@@ -360,10 +396,11 @@ module Make (Streamd : StreamDescriptor) = struct
     in
     let stream_id = Streamd.id descriptor in
     StreamsTbl.add root.all_streams stream_id stream;
-    root.children <- PriorityQueue.add stream_id stream root.children;
+    if root.prioritized
+    then root.children <- PriorityQueue.add stream_id stream root.children;
     if priority != Priority.default_priority
     then reprioritize_stream t ~priority stream;
-    update_t stream 0;
+    if root.prioritized then update_t stream 0;
     activate stream;
     Streamd.set_on_ready descriptor (fun () -> activate stream);
     stream
@@ -456,6 +493,30 @@ module Make (Streamd : StreamDescriptor) = struct
       then implicitly_close_stream descriptor)
     else if stream_id < max_pushed_stream_id
     then implicitly_close_stream descriptor
+
+  (* Without priorities, the streams with something to send are served in
+   * turn: [flush] takes the first stream in [ready], writes what it can of
+   * it, and puts it back at the end if it has more to send. It goes on with
+   * the next stream, each visited once, until one writes. A stream with
+   * nothing to send leaves the queue, as in the priority tree below. *)
+  let flush_ready (Connection root as t) max_seen_ids =
+    let rec loop n =
+      if n > 0 && not root.prioritized
+      then
+        match Queue.take_opt root.ready with
+        | None -> ()
+        | Some (Stream stream as node) ->
+          let written =
+            if Streamd.has_output stream.descriptor then write t node else 0
+          in
+          stream.queued <- false;
+          if Streamd.has_output stream.descriptor
+          then activate node
+          else if not (Streamd.requires_output stream.descriptor)
+          then implicitly_close_idle_stream stream.descriptor max_seen_ids;
+          if written = 0 then loop (n - 1)
+    in
+    loop (Queue.length root.ready)
 
   (* Scheduling algorithm from https://goo.gl/3sSHXJ (based on nghttp2):
    *
@@ -555,7 +616,7 @@ module Make (Streamd : StreamDescriptor) = struct
       | false -> loop children
     in
 
-    ignore (schedule t);
+    if prioritized t then ignore (schedule t) else flush_ready t max_seen_ids;
     tick_closed_streams t
 
   (* XXX(anmonteiro): Consider using `optint` for this?
@@ -618,5 +679,12 @@ module Make (Streamd : StreamDescriptor) = struct
     in
     pp_hum_inner 0 fmt t
 
-  let pp_hum fmt (Connection { children; _ }) = pp_hum fmt children
+  let pp_hum fmt (Connection { children; prioritized; ready; _ }) =
+    if prioritized
+    then pp_hum fmt children
+    else
+      Queue.iter
+        (fun (Stream { descriptor; _ }) ->
+           Format.fprintf fmt "\n%ld" (Streamd.id descriptor))
+        ready
 end

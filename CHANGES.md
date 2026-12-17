@@ -1,6 +1,11 @@
 Unreleased
 --------------
 
+- h2: until a stream has a priority other than the default one, the write
+  scheduler keeps the streams with something to send in a plain queue and
+  serves them in turn, and uses the priority tree only from then on. The
+  tree's persistent priority queues were rebuilt several times in each
+  stream's life, at a cost that grew with the number of open streams
 - h2: the write scheduler keeps in its queues only the streams that have
   something to send, and the streams they depend on. It walked every open
   stream, including those with nothing to send, at each write operation, so
