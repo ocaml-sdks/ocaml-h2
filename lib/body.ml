@@ -40,6 +40,9 @@ module Reader = struct
     { chunks : Bigstringaf.t Httpun_types.IOVec.t Queue.t
     ; mutable closed : bool
     ; mutable read_scheduled : bool
+    ; mutable in_place : bool
+      (* The read scheduled takes a chunk where it was read: see
+         [schedule_read_in_place]. *)
     ; mutable on_eof : unit -> unit
     ; mutable on_read : Bigstringaf.t -> off:int -> len:int -> unit
     ; done_reading : int -> unit
@@ -53,6 +56,7 @@ module Reader = struct
     { chunks = Queue.create ()
     ; closed = false
     ; read_scheduled = false
+    ; in_place = false
     ; on_eof = default_on_eof
     ; on_read = default_on_read
     ; done_reading
@@ -95,15 +99,46 @@ module Reader = struct
   and execute_read t =
     if t.read_scheduled then do_execute_read t t.on_eof t.on_read
 
-  let schedule_read t ~on_eof ~on_read =
+  let schedule_read_ t ~in_place ~on_eof ~on_read =
     if t.read_scheduled
     then failwith "Body.schedule_read: reader already scheduled";
     if not (is_closed t)
     then (
       t.read_scheduled <- true;
+      t.in_place <- in_place;
       t.on_eof <- on_eof;
       t.on_read <- on_read);
     do_execute_read t on_eof on_read
+
+  let schedule_read t ~on_eof ~on_read =
+    schedule_read_ t ~in_place:false ~on_eof ~on_read
+
+  let schedule_read_in_place t ~on_eof ~on_read =
+    schedule_read_ t ~in_place:true ~on_eof ~on_read
+
+  (* A chunk of the body, as a slice of the bytes read, which the runtime may
+     reuse once the connection's [read] returns. A read scheduled with
+     [schedule_read_in_place], with no chunk before this one, gets it where it
+     is; otherwise it is copied, to wait in the queue for a read. *)
+  let write_from_input t ~off ~len buffer =
+    if len > 0
+    then
+      if t.read_scheduled && t.in_place && Queue.is_empty t.chunks
+      then (
+        let on_read = t.on_read in
+        t.read_scheduled <- false;
+        t.on_eof <- default_on_eof;
+        t.on_read <- default_on_read;
+        on_read buffer ~off ~len;
+        (* As in [do_execute_read]. *)
+        t.done_reading len)
+      else
+        Queue.push
+          { Httpun_types.IOVec.buffer = Bigstringaf.copy buffer ~off ~len
+          ; off = 0
+          ; len
+          }
+          t.chunks
 
   let close t =
     t.closed <- true;

@@ -1249,7 +1249,7 @@ module Server_connection_tests = struct
           ; flags = Flags.default_flags
           ; frame_type = Data
           }
-      ; frame_payload = Frame.Data (Bigstringaf.of_string ~off:0 ~len:3 "foo")
+      ; frame_payload = Frame.Data (payload_view_of_string "foo")
       }
     in
     read_frames t [ data_frame ];
@@ -1278,6 +1278,48 @@ module Server_connection_tests = struct
       true
       !body_eof_called
 
+  let test_reading_request_body_in_place () =
+    let chunks = ref [] in
+    let input = ref Bigstringaf.empty in
+    let response =
+      Response.create `OK ~headers:(Headers.of_list [ "content-length", "0" ])
+    in
+    let request_handler reqd =
+      let request_body = Reqd.request_body reqd in
+      let rec on_read bs ~off ~len =
+        chunks := (bs == !input, Bigstringaf.substring bs ~off ~len) :: !chunks;
+        Body.Reader.schedule_read_in_place request_body ~on_read ~on_eof
+      and on_eof () = Reqd.respond_with_string reqd response "" in
+      Body.Reader.schedule_read_in_place request_body ~on_eof ~on_read
+    in
+    let t = create_and_handle_preface ~error_handler request_handler in
+    read_request ~body:"foo" t (Request.create ~scheme:"http" `POST "/");
+    let wire =
+      serialize_frame
+        { Frame.frame_header =
+            { payload_length = 0
+            ; stream_id = 1l
+            ; flags = Flags.(default_flags |> set_end_stream)
+            ; frame_type = Data
+            }
+        ; frame_payload = Frame.Data (payload_view_of_string "foo")
+        }
+    in
+    input := wire;
+    let len = Bigstringaf.length wire in
+    Alcotest.(check int) "Read the entire frame" len (read t wire ~off:0 ~len);
+    Alcotest.(check (list (pair bool string)))
+      "The chunk, in the input"
+      [ true, "foo" ]
+      !chunks;
+    let window_update_and_response_frames =
+      next_write_operation t |> Write_operation.to_write_as_string |> Option.get
+    in
+    report_write_result
+      t
+      (`Ok (String.length window_update_and_response_frames));
+    writer_yields t
+
   let test_rst_stream_frames () =
     let t = create_and_handle_preface default_request_handler in
     let request = Request.create ~scheme:"http" `GET "/" in
@@ -1289,7 +1331,7 @@ module Server_connection_tests = struct
           ; flags = Flags.default_flags
           ; frame_type = Data
           }
-      ; frame_payload = Frame.Data (Bigstringaf.of_string ~off:0 ~len:3 "foo")
+      ; frame_payload = Frame.Data (payload_view_of_string "foo")
       }
     in
     let rst_stream =
@@ -1387,7 +1429,7 @@ module Server_connection_tests = struct
           ; flags = Flags.(default_flags |> set_end_stream)
           ; frame_type = Data
           }
-      ; frame_payload = Frame.Data (Bigstringaf.of_string ~off:0 ~len:3 "foo")
+      ; frame_payload = Frame.Data (payload_view_of_string "foo")
       }
     in
     read_frames t [ data_frame ];
@@ -1432,7 +1474,7 @@ module Server_connection_tests = struct
           ; flags = Flags.(default_flags |> set_end_stream)
           ; frame_type = Data
           }
-      ; frame_payload = Frame.Data (Bigstringaf.of_string ~off:0 ~len:3 "foo")
+      ; frame_payload = Frame.Data (payload_view_of_string "foo")
       }
     in
     read_frames t [ data_frame ];
@@ -1497,7 +1539,8 @@ module Server_connection_tests = struct
                "%d%s%s"
                (Frame.FrameType.serialize frame_type)
                (match frame_payload with
-               | Frame.Data bs -> Printf.sprintf " %S" (bs_to_string bs)
+               | Frame.Data bs ->
+                 Printf.sprintf " %S" (payload_view_to_string bs)
                | _ -> "")
                (if Flags.test_end_stream flags then " END_STREAM" else ""))
           frames
@@ -1695,8 +1738,7 @@ module Server_connection_tests = struct
              else Flags.default_flags)
         ; frame_type = Data
         }
-    ; frame_payload =
-        Frame.Data (Bigstringaf.of_string ~off:0 ~len (String.make len 'a'))
+    ; frame_payload = Frame.Data (payload_view_of_string (String.make len 'a'))
     }
 
   let frame_summary frames =
@@ -1717,12 +1759,8 @@ module Server_connection_tests = struct
            Printf.sprintf "WINDOW_UPDATE %ld %ld" stream_id n
          | Frame.Headers _ ->
            Printf.sprintf "HEADERS %ld%s" stream_id end_stream
-         | Frame.Data bs ->
-           Printf.sprintf
-             "DATA %ld %d%s"
-             stream_id
-             (Bigstringaf.length bs)
-             end_stream
+         | Frame.Data { len; _ } ->
+           Printf.sprintf "DATA %ld %d%s" stream_id len end_stream
          | _ ->
            Printf.sprintf
              "%d %ld"
@@ -2180,7 +2218,8 @@ module Server_connection_tests = struct
               ; flags = Flags.default_flags
               ; frame_type = Data
               }
-          ; frame_payload = Frame.Data (Bigstringaf.create 16384)
+          ; frame_payload =
+              Frame.Data (payload_view_of_string (String.make 16384 '\000'))
           }
         ];
       Alcotest.(check (list (pair int32 int32)))
@@ -2267,6 +2306,9 @@ module Server_connection_tests = struct
     ; ( "reading the request body as it arrives"
       , `Quick
       , test_reading_request_body )
+    ; ( "reading the request body in place"
+      , `Quick
+      , test_reading_request_body_in_place )
     ; "accepting multiple RST_STREAM frames", `Quick, test_rst_stream_frames
     ; ( "a response after the client reset the stream"
       , `Quick

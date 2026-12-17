@@ -156,8 +156,19 @@ let parse_data_frame ({ Frame.stream_id; payload_length; _ } as frame_header) =
       ProtocolError
       "Data frames must be associated with a stream"
   else
+    (* The payload is a view of the input, not a copy: the connection copies
+     * it if it keeps it. It is valid only until the frame has been handled,
+     * which is right after it is parsed, while the input is the same. With
+     * padding, the view is taken once the padding too is in the input: were
+     * the parser to stop for the padding, the input could be another buffer
+     * by the time the frame is handled. *)
+    let view length buffer ~off ~len:_ =
+      Ok (Frame.Data { Httpun_types.IOVec.buffer; off; len = length })
+    in
     let parse_data length =
-      lift (fun bs -> Ok (Frame.Data bs)) (take_bigstring length)
+      if Flags.test_padded frame_header.flags
+      then Unsafe.peek (payload_length - 1) (view length) <* advance length
+      else Unsafe.take length (view length)
     in
     parse_padded_payload frame_header parse_data
 
