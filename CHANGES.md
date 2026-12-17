@@ -1,6 +1,11 @@
 Unreleased
 --------------
 
+- h2: until a stream has a priority other than the default one, the write
+  scheduler keeps the streams with something to send in a plain queue and
+  serves them in turn, and uses the priority tree only from then on. The
+  tree's persistent priority queues were rebuilt several times in each
+  stream's life, at a cost that grew with the number of open streams
 - hpack: a dynamic table starts with room for the entries its size can hold,
   one per 32 bytes, and the encoder's table of names with as many buckets.
   Both were sized one per byte: 96 KiB of the OCaml heap per HTTP/2

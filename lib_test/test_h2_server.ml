@@ -588,6 +588,17 @@ module Server_connection_tests = struct
     | `Write _ -> ()
     | _ -> Alcotest.fail "Expected the response to be written"
 
+  (* The streams in the scheduler's queue at the root: its priority queue,
+   * or, until a stream has a priority of its own, its [ready] queue. *)
+  let root_queue t =
+    let open Scheduler in
+    let (Connection root) = t.streams in
+    if root.prioritized
+    then PriorityQueue.to_list root.children
+    else
+      Queue.fold (fun acc node -> (stream_id node, node) :: acc) [] root.ready
+      |> List.rev
+
   let test_open_existing_stream () =
     let t = create_and_handle_preface ~error_handler default_request_handler in
     let priority =
@@ -602,8 +613,7 @@ module Server_connection_tests = struct
     in
     read_frames t [ priority ];
     let open Scheduler in
-    let (Connection root) = t.streams in
-    let root_children = root.children |> PriorityQueue.to_list in
+    let root_children = root_queue t in
     Alcotest.(check (list int32))
       "Stream has been added to the priority tree"
       [ 1l ]
@@ -622,7 +632,7 @@ module Server_connection_tests = struct
     in
     read_frames t [ headers ];
     let open Scheduler in
-    let new_root_children = root.children |> PriorityQueue.to_list in
+    let new_root_children = root_queue t in
     let (Stream { descriptor; _ }) = new_root_children |> List.hd |> snd in
     Alcotest.(check (list int32))
       "Priority tree still only contains one stream"
@@ -2034,9 +2044,7 @@ module Server_connection_tests = struct
       stream_frames frames
     | _ -> Alcotest.fail "Expected a write operation"
 
-  let scheduler_queue_size t =
-    let (Scheduler.Connection root) = t.streams in
-    Scheduler.PriorityQueue.size root.children
+  let scheduler_queue_size t = List.length (root_queue t)
 
   (* A stream waiting for its response is out of the scheduler's queue, and
    * goes back when the handler responds, and at each write. Stream 3 depends
