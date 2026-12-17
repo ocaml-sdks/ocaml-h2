@@ -1,3 +1,11 @@
+Unreleased
+--------------
+
+- h2: the write scheduler keeps in its queues only the streams that have
+  something to send, and the streams they depend on. It walked every open
+  stream, including those with nothing to send, at each write operation, so
+  the cost of a write grew with the number of open streams
+
 0.13.0 2024-09-04
 --------------
 

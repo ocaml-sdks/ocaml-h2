@@ -1345,6 +1345,118 @@ module Server_connection_tests = struct
 
   (* TODO: test graceful shutdown, allowing lower numbered streams to
      complete. *)
+  (* Frame type, stream and END_STREAM flag of each frame. *)
+  let stream_frames frames =
+    List.map
+      (fun Frame.{ frame_header = { frame_type; stream_id; flags; _ }; _ } ->
+         ( Frame.FrameType.serialize frame_type
+         , stream_id
+         , Flags.test_end_stream flags ))
+      frames
+
+  let stream_frames_t = Alcotest.(list (triple int int32 bool))
+
+  let write_stream_frames t =
+    match next_write_operation t with
+    | `Write iovecs ->
+      let frames = parse_frames (Write_operation.iovecs_to_string iovecs) in
+      report_write_result t (`Ok (IOVec.lengthv iovecs));
+      stream_frames frames
+    | _ -> Alcotest.fail "Expected a write operation"
+
+  let scheduler_queue_size t =
+    let (Scheduler.Connection root) = t.streams in
+    Scheduler.PriorityQueue.size root.children
+
+  (* A stream waiting for its response is out of the scheduler's queue, and
+   * goes back when the handler responds, and at each write. Stream 3 depends
+   * on stream 1: both go back when stream 3 responds. *)
+  let test_late_response () =
+    let reqds = ref [] in
+    let t =
+      create_and_handle_preface ~error_handler (fun reqd ->
+        reqds := reqd :: !reqds)
+    in
+    let hpack_encoder = Hpack.Encoder.create 4096 in
+    let request_frame ?(priority = Priority.default_priority) stream_id =
+      { Frame.frame_header =
+          { payload_length = 0
+          ; stream_id
+          ; flags = Flags.(default_flags |> set_end_header |> set_end_stream)
+          ; frame_type = Headers
+          }
+      ; frame_payload =
+          Frame.Headers
+            ( priority
+            , encode_headers
+                hpack_encoder
+                Headers.(
+                  of_list [ ":method", "GET"; ":scheme", "http"; ":path", "/" ])
+            )
+      }
+    in
+    read_frames
+      t
+      [ request_frame 1l
+      ; request_frame
+          ~priority:{ Priority.default_priority with stream_dependency = 1l }
+          3l
+      ];
+    let (Scheduler.Stream stream3) =
+      opt_exn (Scheduler.get_node t.streams 3l)
+    in
+    Alcotest.(check int32)
+      "Stream 3 depends on stream 1"
+      1l
+      stream3.priority.stream_dependency;
+    writer_yields t;
+    writer_yields t;
+    Alcotest.(check int)
+      "No stream left in the queue"
+      0
+      (scheduler_queue_size t);
+    let[@ocaml.warning "-8"] [ reqd3; reqd1 ] = !reqds in
+    let headers = Frame.FrameType.(serialize Headers)
+    and data = Frame.FrameType.(serialize Data) in
+    let body =
+      Reqd.respond_with_streaming
+        ~flush_headers_immediately:true
+        reqd1
+        (Response.create `OK)
+    in
+    Alcotest.check
+      stream_frames_t
+      "HEADERS for stream 1"
+      [ headers, 1l, false ]
+      (write_stream_frames t);
+    writer_yields t;
+    writer_yields t;
+    Body.Writer.write_string body "hello";
+    Alcotest.check
+      stream_frames_t
+      "DATA for stream 1"
+      [ data, 1l, false ]
+      (write_stream_frames t);
+    writer_yields t;
+    Reqd.respond_with_string reqd3 (Response.create `OK) "world";
+    Alcotest.check
+      stream_frames_t
+      "Response for stream 3"
+      [ headers, 3l, false; data, 3l, true ]
+      (write_stream_frames t);
+    writer_yields t;
+    Body.Writer.close body;
+    Alcotest.check
+      stream_frames_t
+      "END_STREAM for stream 1"
+      [ data, 1l, true ]
+      (write_stream_frames t);
+    writer_yields t;
+    Alcotest.(check int)
+      "No stream left in the queue"
+      0
+      (scheduler_queue_size t)
+
   let suite =
     [ "initial reader state", `Quick, test_initial_reader_state
     ; "shutdown reader closed", `Quick, test_reader_is_closed_after_eof
@@ -1406,6 +1518,7 @@ module Server_connection_tests = struct
     ; ( "reset stream before all DATA frames were sent (streaming response)"
       , `Quick
       , test_reset_stream_streaming_response )
+    ; "response long after the request", `Quick, test_late_response
     ]
 end
 

@@ -113,6 +113,10 @@ type ('state, 'error, 'error_handler) t =
     (* The largest frame payload we're allowed to write. *)
   ; mutable max_frame_size : int
   ; on_close : active:bool -> closed -> unit
+  ; (* Called when the stream may have gained something to send. The
+     * scheduler sets it when the stream is added, so that it puts the stream
+     * back in its queue. *)
+    mutable on_ready : unit -> unit
   }
   constraint 'state = (_, _, _) state
 
@@ -128,9 +132,12 @@ let create id ~max_frame_size writer error_handler on_close =
   ; error_code = No_error
   ; max_frame_size
   ; on_close
+  ; on_ready = ignore
   }
 
 let id { id; _ } = id
+let set_on_ready t f = t.on_ready <- f
+let on_ready t = t.on_ready ()
 let is_idle t = match t.state with Idle -> true | _ -> false
 let is_open t = match t.state with Active (Open _, _) -> true | _ -> false
 

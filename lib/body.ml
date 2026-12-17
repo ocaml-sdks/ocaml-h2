@@ -110,17 +110,24 @@ module Writer = struct
     { faraday : Faraday.t
     ; mutable buffered_bytes : int
     ; writer : Serialize.Writer.t
+    ; on_ready : unit -> unit
     }
 
-  let create buffer ~writer =
-    { faraday = Faraday.of_bigstring buffer; buffered_bytes = 0; writer }
+  let create ?(on_ready = ignore) buffer ~writer =
+    { faraday = Faraday.of_bigstring buffer
+    ; buffered_bytes = 0
+    ; writer
+    ; on_ready
+    }
 
   let create_empty ~writer =
     let t = create Bigstringaf.empty ~writer in
     Faraday.close t.faraday;
     t
 
-  let ready_to_write t = Serialize.Writer.wakeup t.writer
+  let ready_to_write t =
+    t.on_ready ();
+    Serialize.Writer.wakeup t.writer
 
   let write_char t c =
     if not (Faraday.is_closed t.faraday) then Faraday.write_char t.faraday c;

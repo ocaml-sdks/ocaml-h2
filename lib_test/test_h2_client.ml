@@ -1584,6 +1584,145 @@ module Client_connection_tests = struct
       ~on_eof:(fun () -> did_eof := true);
     Alcotest.(check bool) "on_eof called" true !did_eof
 
+  (* Frame type, stream and END_STREAM flag of each frame. *)
+  let stream_frames frames =
+    List.map
+      (fun Frame.{ frame_header = { frame_type; stream_id; flags; _ }; _ } ->
+         ( Frame.FrameType.serialize frame_type
+         , stream_id
+         , Flags.test_end_stream flags ))
+      frames
+
+  let stream_frames_t = Alcotest.(list (triple int int32 bool))
+
+  let write_stream_frames t =
+    let frames, lenv = flush_pending_writes t in
+    report_write_result t (`Ok lenv);
+    stream_frames frames
+
+  let data_type = Frame.FrameType.(serialize Data)
+
+  let scheduler_queue_size t =
+    let (Scheduler.Connection root) = t.streams in
+    Scheduler.PriorityQueue.size root.children
+
+  (* Streams with nothing to send are taken out of the scheduler's queue, and
+   * put back when they write. A stream with data goes out whatever the
+   * streams before it have to send (#162). *)
+  let test_streams_with_nothing_to_send () =
+    let t = create_and_handle_preface () in
+    let request = Request.create ~scheme:"http" `POST "/" in
+    let bodies =
+      List.init 10 (fun _ ->
+        Client_connection.request
+          t
+          request
+          ~flush_headers_immediately:true
+          ~error_handler:default_error_handler
+          ~response_handler:(fun _ _ -> ()))
+    in
+    flush_request t;
+    writer_yielded t;
+    Alcotest.(check int)
+      "No stream left in the queue"
+      0
+      (scheduler_queue_size t);
+    Body.Writer.write_string (List.nth bodies 9) "hello";
+    Alcotest.(check int)
+      "The stream that wrote is in the queue"
+      1
+      (scheduler_queue_size t);
+    Alcotest.check
+      stream_frames_t
+      "DATA for the last stream"
+      [ data_type, 19l, false ]
+      (write_stream_frames t);
+    writer_yielded t;
+    Alcotest.(check int)
+      "No stream left in the queue"
+      0
+      (scheduler_queue_size t);
+    (* The first stream has been out of the queue since its HEADERS. *)
+    let first = List.hd bodies in
+    Body.Writer.write_string first "world";
+    Body.Writer.close first;
+    Alcotest.check
+      stream_frames_t
+      "DATA for the first stream"
+      [ data_type, 1l, false ]
+      (write_stream_frames t);
+    Alcotest.check
+      stream_frames_t
+      "END_STREAM for the first stream"
+      [ data_type, 1l, true ]
+      (write_stream_frames t);
+    writer_yielded t;
+    Body.Writer.close (List.nth bodies 4);
+    Alcotest.check
+      stream_frames_t
+      "END_STREAM for the fifth stream"
+      [ data_type, 9l, true ]
+      (write_stream_frames t);
+    writer_yielded t;
+    Alcotest.(check int)
+      "No stream left in the queue"
+      0
+      (scheduler_queue_size t)
+
+  (* A stream blocked by flow control stays in the queue, and goes on when the
+   * window opens. *)
+  let test_stream_blocked_by_flow_control () =
+    let t =
+      create_and_handle_preface ~settings:Settings.[ InitialWindowSize 5l ] ()
+    in
+    let request = Request.create ~scheme:"http" `POST "/" in
+    let body =
+      Client_connection.request
+        t
+        request
+        ~flush_headers_immediately:true
+        ~error_handler:default_error_handler
+        ~response_handler:(fun _ _ -> ())
+    in
+    flush_request t;
+    Body.Writer.write_string body "hello world";
+    let frames, lenv = flush_pending_writes t in
+    report_write_result t (`Ok lenv);
+    Alcotest.(check (list int))
+      "5 bytes of DATA"
+      [ 5 ]
+      (List.map
+         (fun Frame.{ frame_header = { payload_length; _ }; _ } ->
+            payload_length)
+         frames);
+    writer_yielded t;
+    writer_yielded t;
+    Alcotest.(check int)
+      "The blocked stream stays in the queue"
+      1
+      (scheduler_queue_size t);
+    read_frames
+      t
+      [ { Frame.frame_header =
+            { payload_length = 0
+            ; stream_id = 1l
+            ; flags = Flags.default_flags
+            ; frame_type = WindowUpdate
+            }
+        ; frame_payload = Frame.WindowUpdate 6l
+        }
+      ];
+    let frames, lenv = flush_pending_writes t in
+    report_write_result t (`Ok lenv);
+    Alcotest.(check (list int))
+      "The other 6 bytes of DATA"
+      [ 6 ]
+      (List.map
+         (fun Frame.{ frame_header = { payload_length; _ }; _ } ->
+            payload_length)
+         frames);
+    writer_yielded t
+
   let suite =
     [ "initial reader state", `Quick, test_initial_reader_state
     ; "set up client connection", `Quick, test_set_up_connection
@@ -1648,6 +1787,12 @@ module Client_connection_tests = struct
     ; ( "schedule read when data is already available"
       , `Quick
       , test_schedule_read_with_data_available )
+    ; ( "streams with nothing to send leave the queue"
+      , `Quick
+      , test_streams_with_nothing_to_send )
+    ; ( "stream blocked by flow control"
+      , `Quick
+      , test_stream_blocked_by_flow_control )
     ]
 end
 
