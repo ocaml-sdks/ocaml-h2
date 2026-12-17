@@ -1,6 +1,12 @@
 Unreleased
 --------------
 
+- h2: a frame larger than `SETTINGS_MAX_FRAME_SIZE` gives FRAME_SIZE_ERROR
+  however the input is cut, and the frames that follow it are read. When
+  its payload was all in the buffer, the frame was skipped but later reads
+  could give a FRAME_SIZE_ERROR of their own; a read that held the end of
+  the payload and the next frame hit `assert false`; and parsing resumed
+  with the connection preface, so the next frame was refused
 - h2 (client): when the connection ends after a response ended but before
   the request body did, the response stands, and its body is read to its
   end; the stream failed with `` `Malformed_response "unexpected eof" ``

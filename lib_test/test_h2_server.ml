@@ -236,8 +236,8 @@ module Server_connection_tests = struct
     if is_failure
     then (
       Alcotest.(check int)
-        "read_eof with bad input (triggers a parse error) reads the header"
-        10
+        "read_eof with a frame too large reads its header"
+        9
         c;
       match Reader.next t.reader with
       | `Error _ ->
