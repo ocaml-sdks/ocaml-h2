@@ -1,3 +1,11 @@
+Unreleased
+--------------
+
+- h2: a change of `SETTINGS_INITIAL_WINDOW_SIZE` adjusts the windows of the
+  streams that are not closed. A closed stream stays in the table for some
+  reads, so a change that overflowed its window was a connection error or
+  not, depending on how the input had been read
+
 0.13.0 2024-09-04
 --------------
 

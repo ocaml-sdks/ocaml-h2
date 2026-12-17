@@ -1584,6 +1584,51 @@ module Client_connection_tests = struct
       ~on_eof:(fun () -> did_eof := true);
     Alcotest.(check bool) "on_eof called" true !did_eof
 
+  (* A change of SETTINGS_INITIAL_WINDOW_SIZE adjusts the windows of the streams
+     that are not closed: a closed stream, which stays in the table a while, has
+     no window to overflow. *)
+  let test_initial_window_size_closed_stream () =
+    let error = ref None in
+    let t =
+      create_and_handle_preface ~error_handler:(fun e -> error := Some e) ()
+    in
+    let request_body =
+      Client_connection.request
+        t
+        (Request.create ~scheme:"http" `GET "/")
+        ~flush_headers_immediately:true
+        ~error_handler:ignore
+        ~response_handler:(fun _ _ -> ())
+    in
+    Body.Writer.close request_body;
+    flush_request t;
+    let frame frame_type stream_id payload_length frame_payload =
+      { Frame.frame_header =
+          { payload_length; stream_id; flags = Flags.default_flags; frame_type }
+      ; frame_payload
+      }
+    in
+    read_frames
+      t
+      [ frame WindowUpdate 1l 4 (Frame.WindowUpdate 1000l)
+      ; frame RSTStream 1l 4 (Frame.RSTStream Error_code.Cancel)
+      ; frame
+          Settings
+          0l
+          6
+          (Frame.Settings Settings.[ InitialWindowSize 0x7fffffffl ])
+      ];
+    Alcotest.(check bool) "No connection error" true (!error = None);
+    let frames, lenv = flush_pending_writes t in
+    report_write_result t (`Ok lenv);
+    Alcotest.(check bool)
+      "No GOAWAY"
+      false
+      (List.exists
+         (fun { Frame.frame_header = { frame_type; _ }; _ } ->
+            frame_type = Frame.FrameType.GoAway)
+         frames)
+
   let suite =
     [ "initial reader state", `Quick, test_initial_reader_state
     ; "set up client connection", `Quick, test_set_up_connection
@@ -1648,6 +1693,9 @@ module Client_connection_tests = struct
     ; ( "schedule read when data is already available"
       , `Quick
       , test_schedule_read_with_data_available )
+    ; ( "a window size change and a closed stream"
+      , `Quick
+      , test_initial_window_size_closed_stream )
     ]
 end
 

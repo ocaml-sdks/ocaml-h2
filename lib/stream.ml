@@ -133,6 +133,7 @@ let create id ~max_frame_size writer error_handler on_close =
 let id { id; _ } = id
 let is_idle t = match t.state with Idle -> true | _ -> false
 let is_open t = match t.state with Active (Open _, _) -> true | _ -> false
+let is_closed t = match t.state with Closed _ -> true | _ -> false
 
 let finish_stream t reason =
   let active = match t.state with Active _ -> true | _ -> false in

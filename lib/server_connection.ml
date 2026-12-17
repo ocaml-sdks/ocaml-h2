@@ -870,14 +870,20 @@ let apply_settings_list t settings =
            let exception Local in
            (match
               Scheduler.iter
-                ~f:(fun stream ->
+                ~f:(fun (Scheduler.Stream { descriptor; _ } as stream) ->
                   (* From RFC7540§6.9.2:
                    *   An endpoint MUST treat a change to
                    *   SETTINGS_INITIAL_WINDOW_SIZE that causes any
                    *   flow-control window to exceed the maximum size as a
                    *   connection error (Section 5.4.1) of type
                    *   FLOW_CONTROL_ERROR. *)
-                  if not (Scheduler.add_flow stream growth) then raise Local)
+                  (* A closed stream keeps no window: it stays in the table for a while,
+                   * and how long depends on the reads (see
+                   * [Scheduler.tick_closed_streams]). *)
+                  if
+                    (not (Stream.is_closed descriptor))
+                    && not (Scheduler.add_flow stream growth)
+                  then raise Local)
                 t.streams
             with
            | () -> ()
