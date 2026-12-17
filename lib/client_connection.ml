@@ -1832,6 +1832,7 @@ let create_h2c
 let open_request
       t
       ~flush_headers_immediately
+      ~end_stream
       ~trailers_handler
       request
       ~error_handler
@@ -1839,19 +1840,33 @@ let open_request
   =
   let respd = create_and_add_stream t ~error_handler in
   let request_body =
-    (* Sized from the configuration, as the server's response bodies are: the
-     * peer's SETTINGS_MAX_FRAME_SIZE can be up to 16 MiB. The buffer grows if
-     * a write needs more. *)
-    Body.Writer.create
-      ~stream_id:respd.id
-      (Bigstringaf.create t.config.request_body_buffer_size)
-      ~writer:t.writer
-      ~on_ready:(fun () -> Stream.on_ready respd)
+    if end_stream
+    then (
+      let request_body =
+        Body.Writer.create
+          ~stream_id:respd.id
+          Bigstringaf.empty
+          ~writer:t.writer
+      in
+      Body.Writer.close request_body;
+      request_body)
+    else
+      (* Sized from the configuration, as the server's response bodies are: the
+       * peer's SETTINGS_MAX_FRAME_SIZE can be up to 16 MiB. The buffer grows
+       * if a write needs more. *)
+      Body.Writer.create
+        ~stream_id:respd.id
+        (Bigstringaf.create t.config.request_body_buffer_size)
+        ~writer:t.writer
+        ~on_ready:(fun () -> Stream.on_ready respd)
   in
   let frame_info =
     Writer.make_frame_info
       ~max_frame_size:t.settings.max_frame_size
-      ~flags:Flags.default_flags
+      ~flags:
+        (if end_stream
+         then Flags.(set_end_stream default_flags)
+         else Flags.default_flags)
       respd.id
   in
   Writer.write_request_headers
@@ -1862,22 +1877,35 @@ let open_request
       Priority.default_priority
     frame_info
     request;
-  respd.state <-
-    Active
-      ( Open WaitingForPeer
-      , { request; request_body; response_handler; trailers_handler } );
+  let active_request =
+    { Respd.request; request_body; response_handler; trailers_handler }
+  in
+  if end_stream
+  then (
+    (* From RFC7540§5.1:
+     *   An endpoint sending an END_STREAM flag causes the stream state to
+     *   become "half-closed (local)".
+     *
+     * No request body will wake up the writer to send the HEADERS frame: it
+     * doesn't yield, and stops yielding if an earlier request made it yield,
+     * as closing a request body does. *)
+    respd.state <- Active (HalfClosed WaitingForPeer, active_request);
+    Writer.unyield t.writer)
+  else (
+    (* Closing the request body puts the stream in the half-closed (local)
+     * state. This is handled by {!Respd.flush_request_body}, which transitions
+     * the state once it verifies that there's no more data to send for the
+     * stream. *)
+    respd.state <- Active (Open WaitingForPeer, active_request);
+    if not flush_headers_immediately then Writer.yield t.writer);
   t.active_streams <- t.active_streams + 1;
-  if not flush_headers_immediately then Writer.yield t.writer;
   Writer.wakeup t.writer;
-  (* Closing the request body puts the stream in the half-closed (local) state.
-   * This is handled by {!Respd.flush_request_body}, which transitions the
-   * state once it verifies that there's no more data to send for the
-   * stream. *)
   request_body
 
 let request
       t
       ?(flush_headers_immediately = false)
+      ?(end_stream = false)
       ?(trailers_handler = ignore)
       request
       ~error_handler
@@ -1900,6 +1928,7 @@ let request
     open_request
       t
       ~flush_headers_immediately
+      ~end_stream
       ~trailers_handler
       request
       ~error_handler

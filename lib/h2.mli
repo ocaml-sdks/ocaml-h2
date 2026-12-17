@@ -877,6 +877,7 @@ module Client_connection : sig
   val request :
      t
     -> ?flush_headers_immediately:bool
+    -> ?end_stream:bool
     -> ?trailers_handler:trailers_handler
     -> Request.t
     -> error_handler:error_handler
@@ -889,6 +890,14 @@ module Client_connection : sig
       with its headers and body. [error_handler] will be called for
       {e stream-level} errors. If there are any trailers they will be parsed and
       passed to [trailers_handler].
+
+      If [end_stream] is [true] (it defaults to [false]), the request has no
+      body: its HEADERS frame carries the END_STREAM flag and is sent at once,
+      whatever [flush_headers_immediately] says, and the returned request body
+      is closed already, so that writing to it does nothing. Otherwise, a
+      request without a body ends with an empty DATA frame once the request
+      body is closed. Some servers reject a GET request that is not ended by
+      its HEADERS frame.
 
       HTTP/2 is multiplexed over a single TCP connection and distinguishes
       connection-level errors from stream-level errors. See
