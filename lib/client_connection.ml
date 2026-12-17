@@ -473,6 +473,15 @@ let handle_first_response_bytes
   then t.receiving_headers_for_stream <- Some stream_id;
   handle_headers_block t stream partial_headers flags headers_block
 
+(* The size of the buffer in which a block of trailers is decoded, from the
+ * fragment in the HEADERS frame, as for the first block: Angstrom's default
+ * is 4 KiB. The fragment can be empty, the block coming in CONTINUATION
+ * frames; Angstrom wants a buffer of at least one byte, and cannot grow a
+ * buffer of one byte, as it multiplies its size by 3/2. *)
+let trailers_buffer_size flags headers_block =
+  let len = Bigstringaf.length headers_block in
+  max 2 (if Flags.test_end_header flags then len else 2 * len)
+
 let process_trailer_headers t stream active_response frame_header headers_block =
   let (Scheduler.Stream { descriptor = respd; _ }) = stream in
   let { Frame.stream_id; flags; _ } = frame_header in
@@ -492,7 +501,9 @@ let process_trailer_headers t stream active_response frame_header headers_block 
   else
     let partial_headers =
       { Stream.parse_state =
-          AB.parse (Hpack.Decoder.decode_headers t.hpack_decoder)
+          AB.parse
+            ~initial_buffer_size:(trailers_buffer_size flags headers_block)
+            (Hpack.Decoder.decode_headers t.hpack_decoder)
           (* obviously true at this point. *)
       ; end_stream
       }
@@ -1384,10 +1395,14 @@ let request
       ~error_handler
       ~response_handler
   =
-  let max_frame_size = t.settings.max_frame_size in
   let respd = create_and_add_stream t ~error_handler in
   let request_body =
-    Body.Writer.create (Bigstringaf.create max_frame_size) ~writer:t.writer
+    (* Sized from the configuration, as the server's response bodies are: the
+     * peer's SETTINGS_MAX_FRAME_SIZE can be up to 16 MiB. The buffer grows if
+     * a write needs more. *)
+    Body.Writer.create
+      (Bigstringaf.create t.config.request_body_buffer_size)
+      ~writer:t.writer
   in
   let frame_info =
     Writer.make_frame_info

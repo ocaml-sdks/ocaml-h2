@@ -1,3 +1,12 @@
+Unreleased
+--------------
+
+- h2 (client): the buffer of a request body is `request_body_buffer_size`
+  bytes, 4 KiB by default, where it was the peer's
+  `SETTINGS_MAX_FRAME_SIZE`, up to 16 MiB. It grows if a write needs more
+- h2: a block of trailers is decoded in a buffer the size of the fragment
+  in its HEADERS frame, as the first block is, not in a 4 KiB buffer
+
 0.13.0 2024-09-04
 --------------
 
