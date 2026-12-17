@@ -102,11 +102,10 @@ let parse_frames_bigstring wire =
     | Ok frame -> frames := frame :: !frames
     | _ -> Alcotest.fail "Expected frame to parse successfully."
   in
+  (* The frames that the connection under test writes, of any size that the
+   * protocol allows (RFC7540§4.2): a test may raise the peer's limit. *)
   let reader =
-    Reader.server_frames
-      ~max_frame_size:H2.Settings.default.max_frame_size
-      (fun _ -> ignore)
-      handler
+    Reader.server_frames ~max_frame_size:0xffffff (fun _ -> ignore) handler
   in
   handle_preface reader;
   let _read =

@@ -1584,6 +1584,88 @@ module Client_connection_tests = struct
       ~on_eof:(fun () -> did_eof := true);
     Alcotest.(check bool) "on_eof called" true !did_eof
 
+  (* A DATA frame larger than SETTINGS_MAX_FRAME_SIZE is a stream error, and the
+     frames that follow it are read, however the input is cut: at once, header
+     first, or a byte at a time. *)
+  let test_frame_too_large () =
+    let ping =
+      Test_common.serialize_frame_string
+        { Frame.frame_header =
+            { payload_length = 8
+            ; stream_id = 0l
+            ; flags = Flags.default_flags
+            ; frame_type = Ping
+            }
+        ; frame_payload =
+            Frame.Ping (Bigstringaf.of_string ~off:0 ~len:8 "12345678")
+        }
+    in
+    (* DATA, 20,000 bytes on stream 1, past the default 16,384. *)
+    let wire =
+      "\x00\x4e\x20\x00\x00\x00\x00\x00\x01" ^ String.make 20_000 'a' ^ ping
+    in
+    let run pieces =
+      let t = create_and_handle_preface ~error_handler:ignore () in
+      let request_body =
+        Client_connection.request
+          t
+          (Request.create ~scheme:"http" `GET "/")
+          ~flush_headers_immediately:true
+          ~error_handler:ignore
+          ~response_handler:(fun _ _ -> ())
+      in
+      Body.Writer.close request_body;
+      let _, lenv = flush_pending_writes t in
+      report_write_result t (`Ok lenv);
+      let pending = ref "" in
+      let feed p =
+        let s = !pending ^ p in
+        let n = String.length s in
+        let c = read t ~off:0 ~len:n (Bigstringaf.of_string ~off:0 ~len:n s) in
+        pending := String.sub s c (n - c);
+        (* As a runtime does after each read. *)
+        ignore (next_read_operation t : [ `Read | `Close | `Yield ]);
+        c
+      in
+      List.iter (fun p -> ignore (feed p : int)) pieces;
+      (* What is left, read again as long as the reader takes some. *)
+      while !pending <> "" && feed "" > 0 do
+        ()
+      done;
+      let rec written acc =
+        match next_write_operation t with
+        | `Write iovecs ->
+          let frames = parse_frames (Write_operation.iovecs_to_string iovecs) in
+          report_write_result t (`Ok (IOVec.lengthv iovecs));
+          written (acc @ frames)
+        | _ -> acc
+      in
+      let written = written [] in
+      List.filter_map
+        (fun { Frame.frame_header = { stream_id; flags; _ }; frame_payload } ->
+           match frame_payload with
+           | Frame.RSTStream e ->
+             Some
+               (Printf.sprintf
+                  "RST_STREAM %ld %s"
+                  stream_id
+                  (Error_code.to_string e))
+           | Frame.Ping _ when Flags.test_ack flags -> Some "PING ack"
+           | _ -> None)
+        written
+    in
+    let expected = [ "RST_STREAM 1 FRAME_SIZE_ERROR (0x6)"; "PING ack" ] in
+    let n = String.length wire in
+    Alcotest.(check (list string)) "at once" expected (run [ wire ]);
+    Alcotest.(check (list string))
+      "header first"
+      expected
+      (run [ String.sub wire 0 9; String.sub wire 9 (n - 9) ]);
+    Alcotest.(check (list string))
+      "a byte at a time"
+      expected
+      (run (List.init n (fun i -> String.make 1 wire.[i])))
+
   let suite =
     [ "initial reader state", `Quick, test_initial_reader_state
     ; "set up client connection", `Quick, test_set_up_connection
@@ -1648,6 +1730,7 @@ module Client_connection_tests = struct
     ; ( "schedule read when data is already available"
       , `Quick
       , test_schedule_read_with_data_available )
+    ; "a frame too large", `Quick, test_frame_too_large
     ]
 end
 

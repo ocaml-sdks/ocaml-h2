@@ -444,25 +444,26 @@ let parse_frame parse_context =
   (* If we're parsing a new frame, we didn't yet send a stream error on it *)
   parse_context.did_report_stream_error <- false;
   parse_context.frame_header <- frame_header;
-  (* h2 does unbuffered parsing and the bigarray we read input from is
-   * allocated based on the maximum frame payload negotiated by HTTP/2
-   * communication. If the underlying buffer is smaller than what
-   * the frame can fit, we want to skip the remaining input and skip to the
-   * next frame.
-   *
-   * From RFC7540§5.4.2:
-   *   A stream error is an error related to a specific stream that does
-   *   not affect processing of other streams. *)
-  let is_frame_size_error = payload_length > parse_context.max_frame_size in
-  if is_frame_size_error
-  then
-    parse_context.remaining_bytes_to_skip <-
-      parse_context.remaining_bytes_to_skip + payload_length;
-  lift
-    (function
-      | Ok frame_payload -> Ok { Frame.frame_header; frame_payload }
-      | Error e -> Error e)
-    (parse_frame_payload frame_header)
+  if payload_length > parse_context.max_frame_size
+  then (
+    (* From RFC7540§4.2:
+     *   An endpoint MUST send an error code of FRAME_SIZE_ERROR if a frame
+     *   exceeds the size defined in SETTINGS_MAX_FRAME_SIZE [...]
+     *
+     * h2 does unbuffered parsing, and the buffer the input comes in may be
+     * smaller than the frame: the parser stops at the frame header, whatever
+     * the buffer holds, and the reader skips the payload, in as many reads
+     * as it takes (see [Reader.read_with_more]). The header is committed, so
+     * that the failure is not taken back, and the reader starts skipping
+     * after it. *)
+    parse_context.remaining_bytes_to_skip <- payload_length;
+    commit *> fail "frame size")
+  else
+    lift
+      (function
+        | Ok frame_payload -> Ok { Frame.frame_header; frame_payload }
+        | Error e -> Error e)
+      (parse_frame_payload frame_header)
 
 (* This is the client connection preface. *)
 let connection_preface =
@@ -496,6 +497,10 @@ module Reader = struct
 
   type 'error t =
     { parser : (unit, 'error) result Angstrom.t
+    ; frames : (unit, 'error) result Angstrom.t
+      (* The frames after the connection preface: where parsing resumes
+       * after the payload of a frame too large was skipped. *)
+    ; mutable started : bool
     ; mutable parse_state : 'error parse_state
       (* The state of the parse for the current request *)
     ; mutable closed : bool
@@ -509,8 +514,14 @@ module Reader = struct
 
   type frame = parse_error t
 
-  let create parser parse_context =
-    { parser; parse_state = Initial; closed = false; parse_context }
+  let create parser frames parse_context =
+    { parser
+    ; frames
+    ; started = false
+    ; parse_state = Initial
+    ; closed = false
+    ; parse_context
+    }
 
   let create_parse_context max_frame_size =
     { frame_header = default_frame_header
@@ -560,17 +571,20 @@ module Reader = struct
         frame_handler
     =
     let parse_context = create_parse_context max_frame_size in
+    let frames =
+      skip_many (parse_frame parse_context <* commit >>| frame_handler)
+      >>| fun () -> Ok ()
+    in
     let parser =
       preface_parser parse_context <* commit >>= function
       | Ok (frame, settings_list) ->
         preface_handler frame settings_list;
         (* After having received a valid connection preface, we can start
          * reading other frames now. *)
-        skip_many (parse_frame parse_context <* commit >>| frame_handler)
-        >>| fun () -> Ok ()
+        frames
       | Error _ as error -> return error
     in
-    create parser parse_context
+    create parser frames parse_context
 
   let client_frames preface_handler frame_handler =
     connection_preface_and_frames
@@ -609,16 +623,14 @@ module Reader = struct
       t.parse_state <- Fail error;
       consumed
     | Fail (consumed, marks, msg) ->
-      t.parse_state <- Fail (`Parse (marks, msg));
-      consumed
-    | Partial { committed; continue } ->
-      (* If we have bytes to skip over then it means we've spotted a
-       * FRAME_SIZE_ERROR, a case where, due to our unbuffered parsing, the
-       * payload length declared in a frame header is larger than the
-       * underlying buffer can fit. *)
+      (* If we have bytes to skip over, the parser stopped at the header of a
+       * frame too large (see [parse_frame]). *)
       if t.parse_context.remaining_bytes_to_skip > 0
       then t.parse_state <- Fail (`Error_code Error_code.FrameSizeError)
-      else t.parse_state <- Partial continue;
+      else t.parse_state <- Fail (`Parse (marks, msg));
+      consumed
+    | Partial { committed; continue } ->
+      t.parse_state <- Partial continue;
       committed
 
   let start t state =
@@ -635,21 +647,29 @@ module Reader = struct
         let parser_ctx = t.parse_context in
         let remaining_bytes = parser_ctx.remaining_bytes_to_skip in
         (* Just skip input if we need to *)
-        if remaining_bytes > 0
+        if remaining_bytes > len
         then (
-          assert (remaining_bytes >= len);
-          let remaining_bytes' = remaining_bytes - len in
-          parser_ctx.remaining_bytes_to_skip <- remaining_bytes';
-          assert (remaining_bytes' >= 0);
-          if remaining_bytes' = 0
-          then
-            (* Reset the parser state to `Done` so that we can read the next
-             * frame (after skipping through the bad input) *)
-            t.parse_state <- Initial;
+          parser_ctx.remaining_bytes_to_skip <- remaining_bytes - len;
           len)
+        else if remaining_bytes > 0
+        then (
+          (* The payload ends in this input: the frames that follow it are
+           * read. *)
+          parser_ctx.remaining_bytes_to_skip <- 0;
+          t.parse_state <- Initial;
+          remaining_bytes
+          + read_with_more
+              t
+              bs
+              ~off:(off + remaining_bytes)
+              ~len:(len - remaining_bytes)
+              more)
         else 0
       | Initial ->
-        start t (AU.parse t.parser);
+        (* Once the connection preface is read, parsing resumes with the
+         * frames. *)
+        start t (AU.parse (if t.started then t.frames else t.parser));
+        t.started <- true;
         read_with_more t bs ~off ~len more
       | Partial continue -> transition t (continue bs more ~off ~len)
     in
