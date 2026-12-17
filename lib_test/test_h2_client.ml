@@ -4635,6 +4635,62 @@ module Client_connection_tests = struct
       (Some [ "grpc-status", "0" ])
       (Option.map Headers.to_list !trailers)
 
+  (* Trailers whose HEADERS frame has an empty fragment, the block coming in a
+   * CONTINUATION frame: their buffer, sized from the fragment, is not empty. *)
+  let test_trailers_empty_fragment () =
+    let t = create_and_handle_preface () in
+    let request = Request.create ~scheme:"http" `GET "/" in
+    let trailers = ref None in
+    let body =
+      Client_connection.request
+        t
+        request
+        ~flush_headers_immediately:true
+        ~trailers_handler:(fun headers -> trailers := Some headers)
+        ~error_handler:default_error_handler
+        ~response_handler:(fun _ body ->
+          Body.Reader.schedule_read
+            body
+            ~on_eof:ignore
+            ~on_read:(fun _ ~off:_ ~len:_ -> ()))
+    in
+    Body.Writer.close body;
+    flush_request t;
+    let hpack_encoder = Hpack.Encoder.create 4096 in
+    read_response
+      t
+      hpack_encoder
+      ~flags:Flags.(default_flags |> set_end_header)
+      (Response.create `OK);
+    read_frames
+      t
+      [ { Frame.frame_header =
+            { payload_length = 0
+            ; stream_id = 1l
+            ; flags = Flags.(set_end_stream default_flags)
+            ; frame_type = Headers
+            }
+        ; frame_payload =
+            Frame.Headers (Priority.default_priority, Bigstringaf.empty)
+        }
+      ; { Frame.frame_header =
+            { payload_length = 0
+            ; stream_id = 1l
+            ; flags = Flags.(set_end_header default_flags)
+            ; frame_type = Continuation
+            }
+        ; frame_payload =
+            Frame.Continuation
+              (encode_headers
+                 hpack_encoder
+                 (Headers.of_list [ "grpc-status", "0" ]))
+        }
+      ];
+    Alcotest.(check (option (list (pair string string))))
+      "Trailers"
+      (Some [ "grpc-status", "0" ])
+      (Option.map Headers.to_list !trailers)
+
   let suite =
     [ "initial reader state", `Quick, test_initial_reader_state
     ; "set up client connection", `Quick, test_set_up_connection
@@ -4862,6 +4918,9 @@ module Client_connection_tests = struct
       , `Quick
       , test_request_body_larger_than_buffer )
     ; "trailers", `Quick, test_trailers
+    ; ( "trailers in a CONTINUATION frame, empty HEADERS fragment"
+      , `Quick
+      , test_trailers_empty_fragment )
     ]
 end
 
