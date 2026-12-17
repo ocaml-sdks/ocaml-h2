@@ -163,7 +163,7 @@ let report_error =
          * The frames that follow, in the bytes already read, are not
          * processed: the reader closes now, not once the GOAWAY frame is
          * written. *)
-        if error <> Error_code.NoError then shutdown_reader t;
+        if error <> Error_code.NoError then Reader.stop t.reader;
         if error <> Error_code.NoError
         then (
           t.error_handler (`Protocol_error (error, data));

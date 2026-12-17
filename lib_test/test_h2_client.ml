@@ -2649,6 +2649,36 @@ module Client_connection_tests = struct
       false
       !handler_called
 
+  let test_frame_cut_after_connection_error () =
+    (* A PING on a stream, a connection error, then a frame cut short by the
+     * end of the input, all read at once: the frame that failed to parse
+     * after the connection error is not reported, and the reader closes. *)
+    let t = create_and_handle_preface ~error_handler:(fun _ -> ()) () in
+    let stream_errors = ref 0 in
+    let body =
+      Client_connection.request
+        t
+        (Request.create ~scheme:"http" `GET "/")
+        ~flush_headers_immediately:true
+        ~error_handler:(fun _ -> incr stream_errors)
+        ~response_handler:(fun _ _ -> ())
+    in
+    Body.Writer.close body;
+    flush_request t;
+    let wire =
+      "\x00\x00\x08\x06\x00\x00\x00\x00\x01"
+      ^ String.make 8 'p'
+      ^ "\x00\x00\x0a\x00\x00\x00\x00\x00\x01"
+      ^ "short"
+    in
+    let len = String.length wire in
+    ignore (read_eof t (bs_of_string wire) ~off:0 ~len : int);
+    reader_closed t;
+    Alcotest.(check int)
+      "The stream fails once, with the connection"
+      1
+      !stream_errors
+
   let test_empty_headers_frame () =
     (* An empty HEADERS frame, the header block in a CONTINUATION frame. *)
     let t = create_and_handle_preface ~error_handler:(fun _ -> ()) () in
@@ -4798,6 +4828,9 @@ module Client_connection_tests = struct
     ; ( "frames after a connection error, in the same read"
       , `Quick
       , test_frames_after_connection_error )
+    ; ( "a frame cut short after a connection error"
+      , `Quick
+      , test_frame_cut_after_connection_error )
     ; "an empty HEADERS frame", `Quick, test_empty_headers_frame
     ; ( "a connection error fails the open streams"
       , `Quick
