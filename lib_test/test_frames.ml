@@ -336,4 +336,87 @@ let error_suites =
     (fun (_, files) -> "Error tests", List.map gen_suite files)
     error_fixtures
 
-let () = Alcotest.run "lambda-runtime" (success_suites @ error_suites)
+(* What a server's reader makes of [wire] read in pieces of the sizes [cuts],
+ * each read given back the octets that the previous one left, as the runtimes
+ * do: the frames and errors passed to the frame handler and the errors that
+ * [Reader.next] reports, in order, and the octets left. *)
+let read_in_pieces wire cuts =
+  let open Parse in
+  let results = ref [] in
+  let reader =
+    Reader.server_frames
+      ~max_frame_size:Settings.default.max_frame_size
+      (fun _ -> ignore)
+      (fun result -> results := `Frame result :: !results)
+  in
+  handle_preface reader;
+  let rest, _ =
+    List.fold_left
+      (fun (rest, off) n ->
+         let input = rest ^ String.sub wire off n in
+         let len = String.length input in
+         let read =
+           Reader.read_with_more
+             reader
+             (bs_of_string input)
+             ~off:0
+             ~len
+             Incomplete
+         in
+         (match Reader.next reader with
+         | `Error e -> results := `Next e :: !results
+         | `Read | `Close -> ());
+         String.sub input read (len - read), off + n)
+      ("", 0)
+      cuts
+  in
+  List.rev !results, rest
+
+(* The same frames and errors, however the input is cut. *)
+let check_cuts wire =
+  let n = String.length wire in
+  let expected, rest = read_in_pieces wire [ n ] in
+  let check cuts =
+    Alcotest.(check bool)
+      (Printf.sprintf
+         "Same frames read in pieces of %s"
+         (String.concat ", " (List.map string_of_int cuts)))
+      true
+      (fst (read_in_pieces wire cuts) = expected)
+  in
+  for i = 0 to n do
+    check [ i; n - i ]
+  done;
+  check (List.init n (fun _ -> 1));
+  expected, rest
+
+let wire_of_fixture filename =
+  Json.(read_all filename |> Yojson.Basic.from_string |> member "wire")
+  |> Json.to_string
+  |> string_of_hex
+
+let split_suites =
+  [ ( "Input in pieces"
+    , [ ( "all frames of the fixtures, one after the other"
+        , `Quick
+        , fun () ->
+            let files = List.concat (List.map snd success_fixtures) in
+            let frames, rest =
+              check_cuts (String.concat "" (List.map wire_of_fixture files))
+            in
+            Alcotest.(check int)
+              "Every frame read"
+              (List.length files)
+              (List.length frames);
+            Alcotest.(check string) "Nothing left" "" rest )
+      ; ( "each error fixture"
+        , `Quick
+        , fun () ->
+            List.iter
+              (fun file -> ignore (check_cuts (wire_of_fixture file)))
+              (List.concat (List.map snd error_fixtures)) )
+      ] )
+  ]
+
+let () =
+  Alcotest.run "lambda-runtime" (success_suites @ error_suites @ split_suites)

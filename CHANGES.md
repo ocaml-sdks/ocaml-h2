@@ -1,6 +1,13 @@
 Unreleased
 --------------
 
+- h2: the reader reads each frame header after the connection preface
+  itself, and the payload of a DATA or HEADERS frame without padding or
+  priority, or of a WINDOW_UPDATE frame, when the input holds all of it.
+  Other payloads still go through the Angstrom parsers. Reading a frame went
+  through several Angstrom combinators and allocated about 240 words; a
+  small DATA or HEADERS frame now allocates about 35, in about a third of the
+  time
 - h2: until a stream has a priority other than the default one, the write
   scheduler keeps the streams with something to send in a plain queue and
   serves them in turn, and uses the priority tree only from then on. The
