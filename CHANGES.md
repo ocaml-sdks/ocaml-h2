@@ -1,3 +1,11 @@
+Unreleased
+--------------
+
+- hpack: a dynamic table starts with room for the entries its size can hold,
+  one per 32 bytes, and the encoder's table of names with as many buckets.
+  Both were sized one per byte: 96 KiB of the OCaml heap per HTTP/2
+  connection at the default 4,096 bytes
+
 0.13.0 2024-09-04
 --------------
 

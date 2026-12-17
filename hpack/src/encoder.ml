@@ -83,7 +83,8 @@ let create =
       HeaderFieldsTbl.replace lookup_table name map
   in
   fun capacity ->
-    let lookup_table = HeaderFieldsTbl.create capacity in
+    (* One binding per name in the table: at most [capacity / 32]. *)
+    let lookup_table = HeaderFieldsTbl.create (capacity / 32) in
     { table = Dynamic_table.create ~on_evict:(on_evict lookup_table) capacity
     ; lookup_table
     ; next_seq = 0
