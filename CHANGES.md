@@ -1,6 +1,12 @@
 Unreleased
 --------------
 
+- h2: a stream error for a closed stream that the client still tracks no
+  longer calls the request's error handler, as for one it no longer tracks.
+  A request that ended, for example with the server's RST_STREAM with
+  NO_ERROR, got an error from a later frame in error only if the frame came
+  within a few reads, so the outcome depended on how the server's bytes were
+  split across reads
 - h2: the reader reads each frame header after the connection preface
   itself, and the payload of a DATA or HEADERS frame without padding or
   priority, or of a WINDOW_UPDATE frame, when the input holds all of it.

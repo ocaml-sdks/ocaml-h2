@@ -5145,6 +5145,79 @@ module Client_connection_tests = struct
     writer_closed t;
     reader_closed t
 
+  (* A frame in error for a stream that the server reset with NO_ERROR: the
+     request gets the same outcome however the input is cut (at once, header
+     first, or a byte at a time), whether the closed stream is still tracked
+     when the frame arrives or not. A runtime asks for the next read operation
+     after each read, which ages the closed streams. *)
+  let test_stream_error_after_reset () =
+    let frame stream_id frame_type frame_payload =
+      Test_common.serialize_frame_string
+        { Frame.frame_header =
+            { payload_length = 0
+            ; stream_id
+            ; flags = Flags.default_flags
+            ; frame_type
+            }
+        ; frame_payload
+        }
+    in
+    (* RST_STREAM with NO_ERROR, then DATA, a stream error of type
+     * STREAM_CLOSED (RFC9113§6.1). *)
+    let wire =
+      frame 1l RSTStream (Frame.RSTStream Error_code.NoError)
+      ^ frame 1l Data (Frame.Data (Bigstringaf.of_string ~off:0 ~len:4 "late"))
+    in
+    let run pieces =
+      let errors = ref [] in
+      let error_handler what = function
+        | `Protocol_error (code, _) ->
+          errors := (what ^ " " ^ Error_code.to_string code) :: !errors
+        | _ -> errors := (what ^ " other error") :: !errors
+      in
+      let t =
+        create_and_handle_preface ~error_handler:(error_handler "connection") ()
+      in
+      let request_body =
+        Client_connection.request
+          t
+          (Request.create ~scheme:"http" `GET "/")
+          ~flush_headers_immediately:true
+          ~error_handler:(error_handler "stream")
+          ~response_handler:(fun _ _ -> ())
+      in
+      Body.Writer.close request_body;
+      let _, lenv = flush_pending_writes t in
+      report_write_result t (`Ok lenv);
+      let pending = ref "" in
+      List.iter
+        (fun p ->
+           let s = !pending ^ p in
+           let n = String.length s in
+           let c =
+             read t ~off:0 ~len:n (Bigstringaf.of_string ~off:0 ~len:n s)
+           in
+           pending := String.sub s c (n - c);
+           (* As a runtime does after each read. *)
+           ignore (next_read_operation t : [ `Read | `Close | `Yield ]))
+        pieces;
+      Alcotest.(check string) "All read" "" !pending;
+      List.rev !errors
+    in
+    (* The request ended with the RST_STREAM frame: the DATA frame that
+     * follows does not call its error handler. *)
+    let expected = [] in
+    let n = String.length wire in
+    Alcotest.(check (list string)) "at once" expected (run [ wire ]);
+    Alcotest.(check (list string))
+      "header first"
+      expected
+      (run [ String.sub wire 0 9; String.sub wire 9 (n - 9) ]);
+    Alcotest.(check (list string))
+      "a byte at a time"
+      expected
+      (run (List.init n (fun i -> String.make 1 wire.[i])))
+
   let suite =
     [ "initial reader state", `Quick, test_initial_reader_state
     ; "set up client connection", `Quick, test_set_up_connection
@@ -5205,6 +5278,9 @@ module Client_connection_tests = struct
     ; ( "two RST_STREAM frames no error code"
       , `Quick
       , test_error_handler_double_rst_stream_no_error )
+    ; ( "a stream error after RST_STREAM with NO_ERROR, however the input is cut"
+      , `Quick
+      , test_stream_error_after_reset )
     ; "starting an h2c connection", `Quick, test_h2c
     ; "content-length", `Quick, test_content_length
     ; "premature remote close with pending bytes", `Quick, test_unexpected_eof

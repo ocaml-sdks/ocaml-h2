@@ -188,6 +188,13 @@ let report_error =
         Writer.wakeup t.writer)
     | StreamError (stream_id, error) ->
       (match Scheduler.find t.streams stream_id with
+      | Some { state = Closed _; _ } ->
+        (* The stream is closed, but still tracked: the error is handled as
+         * for a closed stream that is no longer tracked (below), and the
+         * request, which already ended, gets no other outcome. Whether the
+         * stream is still tracked depends on how many reads ago it was
+         * closed, and the outcome must not. *)
+        ()
       | Some respd ->
         Respd.report_error respd (`Protocol_error (error, "")) error
       | None ->
