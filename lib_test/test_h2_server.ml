@@ -2167,6 +2167,27 @@ module Server_connection_tests = struct
     check "48 KiB read" [];
     check "64 KiB read" [ 0l, 32768l; 1l, 32768l ]
 
+  let test_window_updates_small_connection_window () =
+    (* A connection window smaller than the streams': the connection's credit
+     * goes back once half of its own window is read. Held back until half
+     * the stream's window, it would leave the client no room to send. *)
+    let bodies, request_handler = unread_bodies () in
+    let config =
+      { Config.default with
+        initial_window_size = 4194304l
+      ; initial_connection_window_size = Some 65536l
+      }
+    in
+    let t = create_and_handle_preface ~config ~error_handler request_handler in
+    let request = Request.create ~scheme:"http" `POST "/" in
+    read_string t (request_on_stream 1l request);
+    ignore (read_whole_body (List.hd !bodies) : int * bool);
+    read_frames t (split_data 1l 32768);
+    Alcotest.(check (list string))
+      "Half the connection's window read"
+      [ "WINDOW_UPDATE 0 32768" ]
+      (written_frames t)
+
   let suite =
     [ "initial reader state", `Quick, test_initial_reader_state
     ; "shutdown reader closed", `Quick, test_reader_is_closed_after_eof
@@ -2232,6 +2253,9 @@ module Server_connection_tests = struct
       , test_respond_twice_after_finish )
     ; "flow control", `Quick, test_flow_control
     ; "WINDOW_UPDATE held back", `Quick, test_window_updates_held_back
+    ; ( "WINDOW_UPDATE, connection window smaller than the streams'"
+      , `Quick
+      , test_window_updates_small_connection_window )
     ; "the client's SETTINGS_MAX_FRAME_SIZE", `Quick, test_peer_max_frame_size
     ; ( "frames after a connection error, in the same read"
       , `Quick
