@@ -1,3 +1,13 @@
+Unreleased
+--------------
+
+- h2: a stream error for a closed stream that the client still tracks no
+  longer calls the request's error handler, as for one it no longer tracks.
+  A request that ended, for example with the server's RST_STREAM with
+  NO_ERROR, got an error from a later frame in error only if the frame came
+  within a few reads, so the outcome depended on how the server's bytes were
+  split across reads
+
 0.13.0 2024-09-04
 --------------
 
