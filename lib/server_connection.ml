@@ -75,6 +75,9 @@ type t =
      * we haven't eceived an acknowledgment from the client. *)
   ; mutable unacked_settings : int
   ; mutable did_send_go_away : bool
+    (* The bytes read by the application that are not yet given back to the
+     * connection's flow-control window. See {!give_back}. *)
+  ; mutable connection_credit : int32
     (* From RFC7540§4.3:
      *   Header compression is stateful. One compression context and one
      *   decompression context are used for the entire connection. *)
@@ -227,6 +230,27 @@ let send_window_update : type a.
     loop n;
     wakeup_writer t)
 
+(* The credit kept back before a WINDOW_UPDATE for a window of [window]
+ * bytes: half of it, up to 1 MiB. A WINDOW_UPDATE for each chunk read costs
+ * two frames per chunk; held back up to half the window, the credit still
+ * leaves the client half the window to send in. For the connection, [window]
+ * is the configured size, even when it is below HTTP/2's initial window, which
+ * the connection's window keeps: a smaller threshold only sends sooner. *)
+let update_threshold window =
+  max 1l (min 0x100000l (Int32.shift_right_logical window 1))
+
+(* [give_back t pending node ~window len] adds [len] bytes, read by the
+ * application, to the credit [pending] held for [node], and sends it in a
+ * WINDOW_UPDATE once it reaches the threshold for a window of [window] bytes.
+ * Returns the credit still held. *)
+let give_back t pending node ~window len =
+  let pending = Int32.add pending len in
+  if Int32.compare pending (update_threshold window) >= 0
+  then (
+    send_window_update t node pending;
+    0l)
+  else pending
+
 let create_push_stream t parent_stream_id =
   let candidate_push_stream_id = Int32.add t.max_pushed_stream_id 2l in
   if not t.settings.enable_push
@@ -336,6 +360,7 @@ let handle_headers t ~end_stream stream active_stream headers =
           if end_stream
           then Body.Reader.empty
           else
+            let stream_credit = ref 0l in
             Body.Reader.create ~done_reading:(fun len ->
               let len = Int32.of_int len in
               (* From RFC7540§6.9.1:
@@ -345,8 +370,20 @@ let handle_headers t ~end_stream stream active_stream headers =
                *   connection-level flow-control windows. *)
               match reqd.state with
               | Active _ ->
-                send_window_update t t.streams len;
-                send_window_update t stream len
+                t.connection_credit <-
+                  give_back
+                    t
+                    t.connection_credit
+                    t.streams
+                    ~window:(Config.connection_window_size t.config)
+                    len;
+                stream_credit :=
+                  give_back
+                    t
+                    !stream_credit
+                    stream
+                    ~window:t.config.initial_window_size
+                    len
               | Idle | Reserved _ | Closed _ -> ())
         in
         let request_info = Reqd.create_active_request request request_body in
@@ -1294,6 +1331,7 @@ let create_generic ~h2c ~config ~error_handler request_handler =
       ; receiving_headers_for_stream = None
       ; did_send_go_away = false
       ; unacked_settings = 0
+      ; connection_credit = 0l
       ; hpack_encoder = Hpack.Encoder.(create settings.header_table_size)
       ; hpack_decoder = Hpack.Decoder.(create settings.header_table_size)
       }

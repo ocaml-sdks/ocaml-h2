@@ -1,6 +1,10 @@
 Unreleased
 --------------
 
+- h2 (server): hold back the credit for the bytes of a request body read
+  until it reaches half the window, up to 1 MiB, and send it in one
+  WINDOW_UPDATE frame, where each read sent two, one for the connection and
+  one for the stream
 - h2: the table of a connection's streams starts with 64 buckets instead of
   65,536, which took 512 KiB per connection
 - h2: a write operation carries the frames of several streams, up to 64 KiB.

@@ -1347,7 +1347,10 @@ module Server_connection_tests = struct
         ~on_eof:ignore
         ~on_read:(fun _bs ~off:_ ~len:_ -> body_read_called := true)
     in
-    let t = create_and_handle_preface ~error_handler request_handler in
+    (* A window small enough that the bytes read reach the threshold of the
+     * WINDOW_UPDATE frames, half the window. *)
+    let config = { Config.default with initial_window_size = 6l } in
+    let t = create_and_handle_preface ~config ~error_handler request_handler in
     read_request ~body:"request body" t request;
     let data_frame =
       { Frame.frame_header =
@@ -1841,13 +1844,15 @@ module Server_connection_tests = struct
       "One byte over stream 1's window"
       [ "WINDOW_UPDATE 0 1"; "RST_STREAM 1 3" ]
       (written_frames t);
-    (* Reading stream 3's body credits both windows. *)
+    (* Reading stream 3's body credits its window, once half of it is read.
+     * The connection's credit is held back until it reaches half the
+     * connection's window, 131070 bytes. *)
     let received, _ = read_whole_body (List.hd !bodies) in
     Alcotest.(check int) "Stream 3's bytes" 65535 received;
     let frames = written_frames t in
     Alcotest.(check (pair int int))
       "Credited"
-      (65535, 65535)
+      (0, 65535)
       (credited frames 0l, credited frames 3l)
 
   let test_data_frames_fill_connection_window () =
@@ -2104,6 +2109,64 @@ module Server_connection_tests = struct
       0
       (scheduler_queue_size t)
 
+  (* The WINDOW_UPDATE frames written, as (stream, increment). *)
+  let window_updates t =
+    match next_write_operation t with
+    | `Write iovecs ->
+      let frames = parse_frames (Write_operation.iovecs_to_string iovecs) in
+      report_write_result t (`Ok (IOVec.lengthv iovecs));
+      List.map
+        (function
+          | { Frame.frame_header = { stream_id; _ }
+            ; frame_payload = Frame.WindowUpdate n
+            } ->
+            stream_id, n
+          | _ -> Alcotest.fail "Expected WINDOW_UPDATE frames only")
+        frames
+    | `Yield -> []
+    | `Close _ -> Alcotest.fail "Expected a write operation"
+
+  (* A WINDOW_UPDATE frame waits until half the window is read, rather than
+   * two frames for each chunk that the application reads. *)
+  let test_window_updates_held_back () =
+    let request_handler reqd =
+      let request_body = Reqd.request_body reqd in
+      let rec read () =
+        Body.Reader.schedule_read
+          request_body
+          ~on_eof:ignore
+          ~on_read:(fun _bs ~off:_ ~len:_ -> read ())
+      in
+      read ()
+    in
+    let config = { Config.default with initial_window_size = 65536l } in
+    let t = create_and_handle_preface ~config ~error_handler request_handler in
+    read_request
+      ~body:"request body"
+      t
+      (Request.create ~scheme:"http" `POST "/");
+    let check what expected =
+      read_frames
+        t
+        [ { Frame.frame_header =
+              { payload_length = 0
+              ; stream_id = 1l
+              ; flags = Flags.default_flags
+              ; frame_type = Data
+              }
+          ; frame_payload = Frame.Data (Bigstringaf.create 16384)
+          }
+        ];
+      Alcotest.(check (list (pair int32 int32)))
+        what
+        expected
+        (window_updates t)
+    in
+    check "16 KiB read" [];
+    check "32 KiB read, half the windows" [ 0l, 32768l; 1l, 32768l ];
+    check "48 KiB read" [];
+    check "64 KiB read" [ 0l, 32768l; 1l, 32768l ]
+
   let suite =
     [ "initial reader state", `Quick, test_initial_reader_state
     ; "shutdown reader closed", `Quick, test_reader_is_closed_after_eof
@@ -2168,6 +2231,7 @@ module Server_connection_tests = struct
       , `Quick
       , test_respond_twice_after_finish )
     ; "flow control", `Quick, test_flow_control
+    ; "WINDOW_UPDATE held back", `Quick, test_window_updates_held_back
     ; "the client's SETTINGS_MAX_FRAME_SIZE", `Quick, test_peer_max_frame_size
     ; ( "frames after a connection error, in the same read"
       , `Quick
