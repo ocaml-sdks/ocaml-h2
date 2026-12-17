@@ -1,6 +1,9 @@
 Unreleased
 --------------
 
+- h2: a write operation carries the frames of several streams, up to 64 KiB.
+  The scheduler stopped at the first stream that wrote, so k streams with a
+  message each took k write operations
 - h2: the write scheduler keeps in its queues only the streams that have
   something to send, and the streams they depend on. It walked every open
   stream, including those with nothing to send, at each write operation, so

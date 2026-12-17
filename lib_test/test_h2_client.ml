@@ -4531,6 +4531,33 @@ module Client_connection_tests = struct
          frames);
     writer_yielded t
 
+  (* Several streams with something to send go out in one write operation. *)
+  let test_several_streams_in_one_write () =
+    let t = create_and_handle_preface () in
+    let request = Request.create ~scheme:"http" `POST "/" in
+    let bodies =
+      List.init 3 (fun _ ->
+        Client_connection.request
+          t
+          request
+          ~flush_headers_immediately:true
+          ~error_handler:default_error_handler
+          ~response_handler:(fun _ _ -> ()))
+    in
+    flush_request t;
+    List.iter (fun body -> Body.Writer.write_string body "hello") bodies;
+    let frames, lenv = flush_pending_writes t in
+    report_write_result t (`Ok lenv);
+    Alcotest.(check (list (pair int int32)))
+      "DATA for the three streams"
+      Frame.FrameType.
+        [ serialize Data, 1l; serialize Data, 3l; serialize Data, 5l ]
+      (List.map
+         (fun Frame.{ frame_header = { frame_type; stream_id; _ }; _ } ->
+            Frame.FrameType.serialize frame_type, stream_id)
+         frames);
+    writer_yielded t
+
   let suite =
     [ "initial reader state", `Quick, test_initial_reader_state
     ; "set up client connection", `Quick, test_set_up_connection
@@ -4751,6 +4778,9 @@ module Client_connection_tests = struct
     ; ( "stream blocked by flow control"
       , `Quick
       , test_stream_blocked_by_flow_control )
+    ; ( "several streams in one write operation"
+      , `Quick
+      , test_several_streams_in_one_write )
     ]
 end
 
