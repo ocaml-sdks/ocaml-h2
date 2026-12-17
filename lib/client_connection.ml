@@ -1379,6 +1379,7 @@ let create_h2c
 let request
       t
       ?(flush_headers_immediately = false)
+      ?(end_stream = false)
       ?(trailers_handler = ignore)
       request
       ~error_handler
@@ -1387,12 +1388,17 @@ let request
   let max_frame_size = t.settings.max_frame_size in
   let respd = create_and_add_stream t ~error_handler in
   let request_body =
-    Body.Writer.create (Bigstringaf.create max_frame_size) ~writer:t.writer
+    if end_stream
+    then Body.Writer.create_empty ~writer:t.writer
+    else Body.Writer.create (Bigstringaf.create max_frame_size) ~writer:t.writer
   in
   let frame_info =
     Writer.make_frame_info
       ~max_frame_size:t.settings.max_frame_size
-      ~flags:Flags.default_flags
+      ~flags:
+        (if end_stream
+         then Flags.(set_end_stream default_flags)
+         else Flags.default_flags)
       respd.id
   in
   Writer.write_request_headers
@@ -1403,16 +1409,28 @@ let request
       Priority.default_priority
     frame_info
     request;
-  respd.state <-
-    Active
-      ( Open WaitingForPeer
-      , { request; request_body; response_handler; trailers_handler } );
-  if not flush_headers_immediately then Writer.yield t.writer;
+  let active_request =
+    { Respd.request; request_body; response_handler; trailers_handler }
+  in
+  if end_stream
+  then (
+    (* From RFC7540§5.1:
+     *   An endpoint sending an END_STREAM flag causes the stream state to
+     *   become "half-closed (local)".
+     *
+     * No request body will wake up the writer to send the HEADERS frame: it
+     * doesn't yield, and stops yielding if an earlier request made it yield,
+     * as closing a request body does. *)
+    respd.state <- Active (HalfClosed WaitingForPeer, active_request);
+    Writer.unyield t.writer)
+  else (
+    (* Closing the request body puts the stream in the half-closed (local)
+     * state. This is handled by {!Respd.flush_request_body}, which transitions
+     * the state once it verifies that there's no more data to send for the
+     * stream. *)
+    respd.state <- Active (Open WaitingForPeer, active_request);
+    if not flush_headers_immediately then Writer.yield t.writer);
   Writer.wakeup t.writer;
-  (* Closing the request body puts the stream in the half-closed (local) state.
-   * This is handled by {!Respd.flush_request_body}, which transitions the
-   * state once it verifies that there's no more data to send for the
-   * stream. *)
   request_body
 
 (* XXX: we store PING callbacks in FIFO order. Would it ever be the case that

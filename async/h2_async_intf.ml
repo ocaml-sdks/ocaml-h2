@@ -65,6 +65,7 @@ module type Client = sig
   val request :
      'a t
     -> ?flush_headers_immediately:bool
+    -> ?end_stream:bool
     -> ?trailers_handler:Client_connection.trailers_handler
     -> Request.t
     -> error_handler:Client_connection.error_handler
