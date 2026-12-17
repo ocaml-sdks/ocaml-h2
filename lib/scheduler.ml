@@ -50,6 +50,12 @@ module type StreamDescriptor = sig
 
   val id : t -> Stream_identifier.t
   val requires_output : t -> bool
+
+  (* Whether [flush_write_body] has something to write now, flow control
+   * aside. A stream that doesn't is taken out of its parent's queue, and
+   * must call the function given to [set_on_ready] once it does. *)
+  val has_output : t -> bool
+  val set_on_ready : t -> (unit -> unit) -> unit
   val flush_write_body : t -> max_bytes:int -> int
   val finish_stream : t -> Stream.closed_reason -> unit
   val is_idle : t -> bool
@@ -242,6 +248,35 @@ module Make (Streamd : StreamDescriptor) = struct
     let (Parent parent_node) = new_parent in
     inner parent_node
 
+  let update_t node n =
+    let (Stream ({ parent = Parent parent; descriptor; _ } as stream)) = node in
+    let tlast_p =
+      match parent with
+      | Connection { t_last; _ } -> t_last
+      | Stream { t_last; _ } -> t_last
+    in
+    stream.t <- tlast_p + (n * 256 / stream.priority.weight);
+    let id = Streamd.id descriptor in
+    remove_child parent id;
+    let updated_children = PriorityQueue.add id node (children parent) in
+    update_children parent updated_children
+
+  let update_t_last : type a. a node -> int -> unit =
+   fun p_node t_last ->
+    match p_node with
+    | Connection p -> p.t_last <- t_last
+    | Stream p -> p.t_last <- t_last
+
+  (* Puts a stream back in its parent's queue, and its parent in its own
+   * parent's queue, up to the root, so that the next [flush] visits it. A
+   * stream that is in the queue already keeps its place. *)
+  let rec activate : type a. a node -> unit = function
+    | Connection _ -> ()
+    | Stream { descriptor; parent = Parent parent; _ } as node ->
+      let id = Streamd.id descriptor in
+      if not (PriorityQueue.mem id (children parent)) then update_t node 0;
+      activate parent
+
   let reprioritize_stream (Connection root as t) ~priority stream_node =
     let (Stream stream) = stream_node in
     let new_parent, new_priority =
@@ -301,27 +336,13 @@ module Make (Streamd : StreamDescriptor) = struct
         (* From RFC7540§5.3.1:
          *   When assigning a dependency on another stream, the stream is added
          *   as a new dependency of the parent stream. *)
-        set_parent stream_node ~exclusive new_parent);
+        set_parent stream_node ~exclusive new_parent;
+        (* The streams that moved may have output: put them, and their new
+         * ancestors, in the queues. *)
+        let (Parent new_parent_node) = new_parent in
+        activate new_parent_node;
+        activate stream_node);
       stream.priority <- new_priority)
-
-  let update_t node n =
-    let (Stream ({ parent = Parent parent; descriptor; _ } as stream)) = node in
-    let tlast_p =
-      match parent with
-      | Connection { t_last; _ } -> t_last
-      | Stream { t_last; _ } -> t_last
-    in
-    stream.t <- tlast_p + (n * 256 / stream.priority.weight);
-    let id = Streamd.id descriptor in
-    remove_child parent id;
-    let updated_children = PriorityQueue.add id node (children parent) in
-    update_children parent updated_children
-
-  let update_t_last : type a. a node -> int -> unit =
-   fun p_node t_last ->
-    match p_node with
-    | Connection p -> p.t_last <- t_last
-    | Stream p -> p.t_last <- t_last
 
   let add
         (Connection root as t)
@@ -343,6 +364,8 @@ module Make (Streamd : StreamDescriptor) = struct
     if priority != Priority.default_priority
     then reprioritize_stream t ~priority stream;
     update_t stream 0;
+    activate stream;
+    Streamd.set_on_ready descriptor (fun () -> activate stream);
     stream
 
   let get_node (Connection root) stream_id =
@@ -449,7 +472,15 @@ module Make (Streamd : StreamDescriptor) = struct
    * 11     update t[i] and push it into queue again
    * 12
    * 13 schedule(0)
-   *)
+   *
+   * A stream is "active" when it has something to write now (flow control
+   * aside, see `Streamd.has_output`), or when one of its descendants does.
+   * Only active streams stay in the queues: an inactive stream is taken out
+   * when the walk below meets it, and `activate` puts it back when it gains
+   * output. The walk thus costs what the active streams cost, however many
+   * streams are open. Taking out every stream that has nothing to send, and
+   * not only those that never will, is also what keeps a stream with
+   * nothing to send from holding up the others. *)
   let flush t max_seen_ids =
     let rec schedule : type a. a node -> int * bool = function
       | Connection _ as p_node ->
@@ -457,7 +488,7 @@ module Make (Streamd : StreamDescriptor) = struct
         traverse p_node
       | Stream ({ descriptor; _ } as stream) as p_node ->
         let written =
-          if Streamd.requires_output descriptor
+          if Streamd.has_output descriptor
           then
             (* In this branch, flow-control has no bearing on activity, otherwise
              * a flow-controlled stream would be considered inactive (because it
@@ -471,7 +502,7 @@ module Make (Streamd : StreamDescriptor) = struct
           (* We check for activity again, because the stream may have gone
            * inactive after the call to `write` above. *)
           let subtree_is_active =
-            Streamd.requires_output descriptor
+            Streamd.has_output descriptor
             || not (PriorityQueue.is_empty stream.children)
           in
           written, subtree_is_active
@@ -480,7 +511,7 @@ module Make (Streamd : StreamDescriptor) = struct
              have. *)
           let written, subtree_is_active' = traverse p_node in
           let subtree_is_active =
-            Streamd.requires_output descriptor || subtree_is_active'
+            Streamd.has_output descriptor || subtree_is_active'
           in
           (match written with
           | 0 -> written, subtree_is_active
@@ -498,9 +529,8 @@ module Make (Streamd : StreamDescriptor) = struct
 
           if not subtree_is_active
           then (
-            implicitly_close_idle_stream i.descriptor max_seen_ids;
-            (* XXX(anmonteiro): we may not want to remove from the tree right
-             * away. *)
+            if not (Streamd.requires_output i.descriptor)
+            then implicitly_close_idle_stream i.descriptor max_seen_ids;
             remove_child p_node id);
 
           (match written with
@@ -513,9 +543,9 @@ module Make (Streamd : StreamDescriptor) = struct
             if subtree_is_active then update_t i_node written;
             written, subtree_is_active)
         | None ->
-          (* No data written, but queue was not originally empty.
-           * Therefore, we can't determine the subtree is inactive. *)
-          0, true
+          (* No data written. The children that remain in the queue are
+           * active, blocked by flow control. *)
+          0, not (PriorityQueue.is_empty (children p_node))
       in
       let children = children p_node in
       match PriorityQueue.is_empty children with

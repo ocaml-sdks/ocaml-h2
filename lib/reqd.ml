@@ -183,6 +183,7 @@ let send_fixed_response (t : t) s response data =
     if should_send_data
     then s.response_state <- Fixed { response; iovec }
     else s.response_state <- Complete response;
+    Stream.on_ready t;
     Writer.wakeup t.writer
   | Streaming _ -> failwith "h2.Reqd.respond_with_*: response already started"
   | Fixed _ -> failwith "h2.Reqd.respond_with_*: response already sent"
@@ -247,6 +248,7 @@ let unsafe_respond_with_data (t : t) response data =
     Writer.flush t.writer (fun _reason ->
       (* TODO(anmonteiro): different if closed? *)
       t.state <- Active (HalfClosed request_info, stream);
+      Stream.on_ready t;
       close_stream_if_complete t stream)
   | Closed closed -> respond_on_closed_stream "respond_with_*" closed
 
@@ -273,12 +275,16 @@ let send_streaming_response ~flush_headers_immediately (t : t) s response =
     in
     let response_body_buffer = Bigstringaf.create s.body_buffer_size in
     let response_body =
-      Body.Writer.create response_body_buffer ~writer:t.writer
+      Body.Writer.create
+        response_body_buffer
+        ~writer:t.writer
+        ~on_ready:(fun () -> Stream.on_ready t)
     in
     Writer.write_response_headers t.writer s.encoder frame_info response;
     if wait_for_first_flush then Writer.yield t.writer;
     s.response_state <-
       Streaming { response; response_body; trailers = Headers.empty };
+    Stream.on_ready t;
     Writer.wakeup t.writer;
     response_body
   | Streaming _ ->
@@ -301,7 +307,8 @@ let unsafe_respond_with_streaming (t : t) ~flush_headers_immediately response =
      *   stream to open in a "half-closed (remote)" state. *)
     Writer.flush t.writer (fun _reason ->
       (* TODO(anmonteiro): different if closed? *)
-      t.state <- Active (HalfClosed request_info, stream));
+      t.state <- Active (HalfClosed request_info, stream);
+      Stream.on_ready t);
     response_body
   | Closed closed ->
     respond_on_closed_stream "respond_with_streaming" closed;
@@ -451,6 +458,20 @@ let requires_output (t : t) =
     | Streaming _ -> true
     | Waiting -> true)
   | Closed _ -> false
+
+(* Whether [flush_response_body] has something to write: bytes, or the end
+ * of the response. Flow control is not taken into account, so that a stream
+ * blocked by its window stays in the scheduler's queue. *)
+let has_output (t : t) =
+  match t.state with
+  | Active ((Open _ | HalfClosed _), { response_state; _ }) ->
+    (match response_state with
+    | Streaming { response_body; _ } ->
+      Body.Writer.has_pending_output response_body
+      || Body.Writer.is_closed response_body
+    | Fixed { iovec = { len; _ }; _ } -> len > 0
+    | Waiting | Complete _ -> false)
+  | Idle | Reserved _ | Closed _ -> false
 
 let flush_request_body (t : t) =
   match t.state with

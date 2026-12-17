@@ -197,6 +197,16 @@ let requires_output (t : t) =
   | Active (HalfClosed _, _) -> false
   | Closed _ -> false
 
+(* Whether [flush_request_body] has something to write: bytes, or the end of
+ * the request. Flow control is not taken into account, so that a stream
+ * blocked by its window stays in the scheduler's queue. *)
+let has_output (t : t) =
+  match t.state with
+  | Active (Open _, { request_body; _ }) ->
+    Body.Writer.has_pending_output request_body
+    || Body.Writer.is_closed request_body
+  | Idle | Reserved _ | Active (HalfClosed _, _) | Closed _ -> false
+
 let flush_request_body (t : t) ~max_bytes =
   match t.state with
   | Active (Open active_state, ({ request_body; _ } as s)) ->

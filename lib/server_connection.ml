@@ -43,6 +43,7 @@ module Scheduler = Scheduler.Make (struct
 
     let flush_write_body = Reqd.flush_response_body
     let requires_output = Reqd.requires_output
+    let has_output = Reqd.has_output
   end)
 
 type request_handler = Reqd.t -> unit

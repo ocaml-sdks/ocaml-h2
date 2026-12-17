@@ -1,6 +1,10 @@
 Unreleased
 --------------
 
+- h2: the write scheduler keeps in its queues only the streams that have
+  something to send, and the streams they depend on. It walked every open
+  stream, including those with nothing to send, at each write operation, so
+  the cost of a write grew with the number of open streams
 - h2: a change of `SETTINGS_INITIAL_WINDOW_SIZE` adjusts the windows of the
   streams that are not closed. A closed stream stays in the table for some
   reads, so a change that overflowed its window was a connection error or

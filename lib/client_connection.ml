@@ -44,6 +44,7 @@ module Scheduler = Scheduler.Make (struct
 
     let flush_write_body = Respd.flush_request_body
     let requires_output = Respd.requires_output
+    let has_output = Respd.has_output
   end)
 
 module Queue = struct
@@ -1832,6 +1833,7 @@ let open_request
       ~stream_id:respd.id
       (Bigstringaf.create max_frame_size)
       ~writer:t.writer
+      ~on_ready:(fun () -> Stream.on_ready respd)
   in
   let frame_info =
     Writer.make_frame_info
