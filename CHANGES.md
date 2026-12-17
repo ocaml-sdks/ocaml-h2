@@ -241,6 +241,10 @@ Unreleased
   the END_STREAM flag, rather than an empty DATA frame ending the stream once
   the request body is closed. Some servers, such as lighttpd, reject a GET
   request ended by a DATA frame.
+- h2: in the client, an error that the bytes given with the end of the input
+  hold, such as a frame too large, is reported as it would be had the bytes
+  come before the end, rather than hidden by the end's PROTOCOL_ERROR
+  ("unexpected eof"); a frame cut short by the end still gives the latter
 
 0.13.0 2024-09-04
 --------------

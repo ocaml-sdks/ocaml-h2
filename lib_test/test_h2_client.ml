@@ -5218,6 +5218,82 @@ module Client_connection_tests = struct
       expected
       (run (List.init n (fun i -> String.make 1 wire.[i])))
 
+  (* The errors that the last bytes before the end of the input hold are the
+     same however the input is cut: at once, header first, or a byte at a time.
+     Here, two DATA frames larger than SETTINGS_MAX_FRAME_SIZE, stream errors,
+     then the header of a PING frame larger than it, a connection error, all
+     before the end of the input; or a DATA frame cut short by the end of the
+     input. As a runtime does, the bytes that a read leaves are read again, with
+     the next ones or with the end of the input. *)
+  let test_errors_before_eof () =
+    let data_too_large =
+      (* DATA, 20,000 bytes on stream 1, past the default 16,384. *)
+      "\x00\x4e\x20\x00\x00\x00\x00\x00\x01" ^ String.make 20_000 'a'
+    in
+    (* PING, 20,000 bytes, which do not come. *)
+    let ping_too_large = "\x00\x4e\x20\x06\x00\x00\x00\x00\x00" in
+    let run pieces =
+      let errors = ref [] in
+      let error_handler what = function
+        | `Protocol_error (code, _) ->
+          errors := (what ^ " " ^ Error_code.to_string code) :: !errors
+        | `Malformed_response m -> errors := (what ^ " " ^ m) :: !errors
+        | _ -> errors := (what ^ " other error") :: !errors
+      in
+      let t =
+        create_and_handle_preface ~error_handler:(error_handler "connection") ()
+      in
+      let request_body =
+        Client_connection.request
+          t
+          (Request.create ~scheme:"http" `GET "/")
+          ~flush_headers_immediately:true
+          ~error_handler:(error_handler "stream")
+          ~response_handler:(fun _ _ -> ())
+      in
+      Body.Writer.close request_body;
+      let _, lenv = flush_pending_writes t in
+      report_write_result t (`Ok lenv);
+      let pending = ref "" in
+      let input ~eof p =
+        let s = !pending ^ p in
+        let n = String.length s in
+        let bs = Bigstringaf.of_string ~off:0 ~len:n s in
+        let c =
+          if eof then read_eof t bs ~off:0 ~len:n else read t bs ~off:0 ~len:n
+        in
+        pending := String.sub s c (n - c);
+        ignore (next_read_operation t : [ `Read | `Close | `Yield ])
+      in
+      List.iter (input ~eof:false) pieces;
+      input ~eof:true "";
+      List.rev !errors
+    in
+    let check name wire expected =
+      let n = String.length wire in
+      Alcotest.(check (list string))
+        (name ^ ", at once")
+        expected
+        (run [ wire ]);
+      Alcotest.(check (list string))
+        (name ^ ", header first")
+        expected
+        (run [ String.sub wire 0 9; String.sub wire 9 (n - 9) ]);
+      Alcotest.(check (list string))
+        (name ^ ", a byte at a time")
+        expected
+        (run (List.init n (fun i -> String.make 1 wire.[i])))
+    in
+    check
+      "frames too large"
+      (data_too_large ^ data_too_large ^ ping_too_large)
+      [ "stream FRAME_SIZE_ERROR (0x6)"; "connection FRAME_SIZE_ERROR (0x6)" ];
+    check
+      "a frame cut short"
+      (* DATA, 100 bytes on stream 1, of which 10 come. *)
+      ("\x00\x00\x64\x00\x00\x00\x00\x00\x01" ^ String.make 10 'a')
+      [ "stream unexpected eof"; "connection PROTOCOL_ERROR (0x1)" ]
+
   let suite =
     [ "initial reader state", `Quick, test_initial_reader_state
     ; "set up client connection", `Quick, test_set_up_connection
@@ -5435,6 +5511,9 @@ module Client_connection_tests = struct
       , `Quick
       , test_largest_connection_window_late_frames )
     ; "a frame too large", `Quick, test_frame_too_large
+    ; ( "errors before the end of the input, however it is cut"
+      , `Quick
+      , test_errors_before_eof )
     ; ( "a window size change and a closed stream"
       , `Quick
       , test_initial_window_size_closed_stream )
