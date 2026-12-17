@@ -1,3 +1,13 @@
+Unreleased
+--------------
+
+- h2: `Body.Reader.schedule_read_in_place`, a read that gets the bytes of a
+  DATA frame where they were read, in the runtime's buffer, rather than a copy.
+  The slice is valid only as long as the runtime leaves that buffer as it is,
+  in general until `on_read` returns. Bytes that come while no read is
+  scheduled are copied, as before. The parser no longer copies a DATA payload:
+  the connection copies it when it is to be kept
+
 0.13.0 2024-09-04
 --------------
 

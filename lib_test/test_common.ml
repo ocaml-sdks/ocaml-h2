@@ -18,6 +18,13 @@ let bs_to_string bs =
   Bigstringaf.substring ~off ~len bs
 
 let bs_of_string s = Bigstringaf.of_string ~off:0 ~len:(String.length s) s
+
+let payload_view_to_string { Httpun_types.IOVec.buffer; off; len } =
+  Bigstringaf.substring ~off ~len buffer
+
+let payload_view_of_string s =
+  { Httpun_types.IOVec.buffer = bs_of_string s; off = 0; len = String.length s }
+
 let string_of_hex s = Hex.to_string (`Hex s)
 
 let hex_of_string s =
@@ -32,7 +39,8 @@ let write_frame ?padding t { Frame.frame_header; frame_payload } =
   let { Frame.flags; stream_id; _ } = frame_header in
   let info = Writer.make_frame_info ~flags ?padding stream_id in
   match frame_payload with
-  | Data body -> Writer.schedule_data t info body
+  | Data { Httpun_types.IOVec.buffer; off; len } ->
+    Writer.schedule_data t info ~off ~len buffer
   | Headers (priority, headers_block) ->
     (* Block already HPACK-encoded. *)
     write_headers_frame t.encoder info ~priority (make_iovecs headers_block)

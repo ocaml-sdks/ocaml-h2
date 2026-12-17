@@ -341,6 +341,21 @@ module Body : sig
         The application is responsible for scheduling subsequent reads, either
         within the [on_read] callback or by some other mechanism. *)
 
+    val schedule_read_in_place :
+       t
+      -> on_eof:(unit -> unit)
+      -> on_read:(Bigstringaf.t -> off:int -> len:int -> unit)
+      -> unit
+    (** [schedule_read_in_place t ~on_eof ~on_read] is {!schedule_read}, but
+        the bytes of a DATA frame that comes while the read is scheduled are
+        not copied: [on_read] gets them where they are, in the buffer that the
+        runtime passed to the connection's [read] or [read_eof]. Such a slice
+        is valid only as long as the runtime leaves that buffer as it is: in
+        general, only until [on_read] returns. h2 does not use it after that,
+        and gives its bytes back to the flow-control windows then. The bytes
+        that came while no read was scheduled were copied, and [on_read] gets
+        that copy, which stays valid, as with {!schedule_read}. *)
+
     val close : t -> unit
     (** [close t] closes [t], indicating that any subsequent input received
         should be discarded. *)

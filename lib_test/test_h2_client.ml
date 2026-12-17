@@ -1233,6 +1233,273 @@ module Client_connection_tests = struct
       true
       !body_eof_called
 
+  (* Sends a GET request and reads the response's HEADERS; the response body
+     comes back, with no read scheduled. *)
+  let response_body_of_get ?(error_handler = default_error_handler) t =
+    let request = Request.create ~scheme:"http" `GET "/" in
+    let response_body = ref None in
+    let response_handler _response body = response_body := Some body in
+    let request_body =
+      Client_connection.request
+        t
+        request
+        ~flush_headers_immediately:true
+        ~error_handler
+        ~response_handler
+    in
+    Body.Writer.close request_body;
+    flush_request t;
+    let hpack_encoder = Hpack.Encoder.create 4096 in
+    read_response
+      t
+      hpack_encoder
+      ~flags:Flags.(default_flags |> set_end_header)
+      (Response.create `OK);
+    Option.get !response_body
+
+  (* The bytes of a DATA frame of stream 1 with payload [s]. *)
+  let data_frame_wire ?(flags = Flags.default_flags) ?padding s =
+    let writer = Writer.create 4096 in
+    let frame_info = Writer.make_frame_info ~flags ?padding 1l in
+    Writer.write_data writer frame_info s;
+    Faraday.serialize_to_string (Writer.faraday writer)
+
+  (* Reads [wire] whole, from a buffer of its own, which is returned. *)
+  let read_wire t wire =
+    let len = String.length wire in
+    let buffer = bs_of_string wire in
+    Alcotest.(check int) "Read the entire input" len (read t buffer ~off:0 ~len);
+    buffer
+
+  (* What the runtime does to its buffer once [read] has returned. *)
+  let scribble buffer =
+    for i = 0 to Bigstringaf.length buffer - 1 do
+      Bigstringaf.set buffer i 'X'
+    done
+
+  let test_kept_response_body_chunk () =
+    let t = create_and_handle_preface () in
+    let body = response_body_of_get t in
+    let kept = ref None in
+    Body.Reader.schedule_read body ~on_eof:ignore ~on_read:(fun bs ~off ~len ->
+      kept := Some (bs, off, len));
+    read_response_body t "foo" ~flags:Flags.default_flags;
+    (* The application keeps the chunk and reads again later, after more of the
+       body has come. *)
+    read_response_body t "bar";
+    let bs, off, len = Option.get !kept in
+    Alcotest.(check string)
+      "The chunk kept is intact"
+      "foo"
+      (Bigstringaf.substring bs ~off ~len);
+    let second = ref "" in
+    Body.Reader.schedule_read body ~on_eof:ignore ~on_read:(fun bs ~off ~len ->
+      second := Bigstringaf.substring bs ~off ~len);
+    Alcotest.(check string) "Second chunk" "bar" !second
+
+  let test_padded_data_split schedule_read () =
+    let t = create_and_handle_preface () in
+    let body = response_body_of_get t in
+    let chunks = ref [] in
+    let rec on_read bs ~off ~len =
+      chunks := Bigstringaf.substring bs ~off ~len :: !chunks;
+      schedule_read body ~on_eof:ignore ~on_read
+    in
+    schedule_read body ~on_eof:ignore ~on_read;
+    let padding = Bigstringaf.of_string ~off:0 ~len:8 "PPPPPPPP" in
+    let wire =
+      data_frame_wire
+        ~flags:Flags.(default_flags |> set_end_stream)
+        ~padding
+        "foo"
+    in
+    let wire_len = String.length wire in
+    (* The first read has the payload but not all of the padding: at most the
+       frame header is consumed. The runtime then hands the rest over again, in
+       another buffer, and reuses the first one. *)
+    let first = bs_of_string (String.sub wire 0 (wire_len - 2)) in
+    let consumed = read t first ~off:0 ~len:(wire_len - 2) in
+    Alcotest.(check bool) "The payload is not consumed" true (consumed <= 9);
+    scribble first;
+    let rest = wire_len - consumed in
+    let read_rest = read t (bs_of_string wire) ~off:consumed ~len:rest in
+    Alcotest.(check int) "The rest of the frame is read" rest read_rest;
+    Alcotest.(check (list string)) "Body" [ "foo" ] (List.rev !chunks)
+
+  let test_read_in_place () =
+    let t = create_and_handle_preface () in
+    let body = response_body_of_get t in
+    let chunks = ref [] in
+    Body.Reader.schedule_read_in_place
+      body
+      ~on_eof:ignore
+      ~on_read:(fun bs ~off ~len ->
+        chunks := (bs, off, Bigstringaf.substring bs ~off ~len) :: !chunks);
+    let input = read_wire t (data_frame_wire "foo") in
+    match !chunks with
+    | [ (bs, off, s) ] ->
+      Alcotest.(check bool) "The chunk is in the input" true (bs == input);
+      Alcotest.(check int) "After the frame header" 9 off;
+      Alcotest.(check string) "Chunk" "foo" s
+    | _ -> Alcotest.fail "Expected one chunk"
+
+  let test_read_in_place_after_data () =
+    let t = create_and_handle_preface () in
+    let body = response_body_of_get t in
+    let input = read_wire t (data_frame_wire "foo") in
+    (* No read was scheduled: the runtime's buffer can be reused. *)
+    scribble input;
+    let chunk = ref "" in
+    Body.Reader.schedule_read_in_place
+      body
+      ~on_eof:ignore
+      ~on_read:(fun bs ~off ~len ->
+        Alcotest.(check bool) "A copy" false (bs == input);
+        chunk := Bigstringaf.substring bs ~off ~len);
+    Alcotest.(check string) "Chunk" "foo" !chunk
+
+  (* Two DATA frames in one read: the second one waits, as a copy, unless
+     [on_read] reads again. *)
+  let test_read_in_place_two_frames ~again () =
+    let t = create_and_handle_preface () in
+    let body = response_body_of_get t in
+    let chunks = ref [] in
+    let rec on_read bs ~off ~len =
+      chunks := (bs, Bigstringaf.substring bs ~off ~len) :: !chunks;
+      if again
+      then Body.Reader.schedule_read_in_place body ~on_eof:ignore ~on_read
+    in
+    Body.Reader.schedule_read_in_place body ~on_eof:ignore ~on_read;
+    let input = read_wire t (data_frame_wire "foo" ^ data_frame_wire "bar") in
+    scribble input;
+    if not again
+    then Body.Reader.schedule_read_in_place body ~on_eof:ignore ~on_read;
+    let chunks = List.rev !chunks in
+    Alcotest.(check (list string))
+      "Chunks"
+      [ "foo"; "bar" ]
+      (List.map (fun (_, s) -> s) chunks);
+    Alcotest.(check (list bool))
+      "Chunks in the input"
+      [ true; again ]
+      (List.map (fun (bs, _) -> bs == input) chunks)
+
+  (* The body's end, in the same read as its last bytes: with END_STREAM on the
+     DATA frame, or with trailers. *)
+  let test_read_in_place_end ~trailers () =
+    let t = create_and_handle_preface () in
+    let body = response_body_of_get t in
+    let events = ref [] in
+    let rec on_read bs ~off ~len =
+      events := Bigstringaf.substring bs ~off ~len :: !events;
+      Body.Reader.schedule_read_in_place body ~on_read ~on_eof:(fun () ->
+        events := "eof" :: !events)
+    in
+    Body.Reader.schedule_read_in_place body ~on_eof:ignore ~on_read;
+    let wire =
+      if trailers
+      then (
+        let writer = Writer.create 4096 in
+        let frame_info =
+          Writer.make_frame_info
+            ~flags:Flags.(default_flags |> set_end_stream |> set_end_header)
+            1l
+        in
+        Writer.write_response_trailers
+          writer
+          (Hpack.Encoder.create 4096)
+          frame_info
+          (Headers.of_list [ "grpc-status", "0" ]);
+        data_frame_wire "foo"
+        ^ Faraday.serialize_to_string (Writer.faraday writer))
+      else data_frame_wire ~flags:Flags.(default_flags |> set_end_stream) "foo"
+    in
+    ignore (read_wire t wire : Bigstringaf.t);
+    Alcotest.(check (list string)) "Events" [ "foo"; "eof" ] (List.rev !events)
+
+  (* The window updates do not depend on how the body is read. *)
+  let test_read_in_place_window_updates () =
+    let window_updates schedule_read =
+      (* A window small enough that the four frames below get credit back, if
+         the credit is held back until it reaches half the window. *)
+      let config = { Config.default with initial_window_size = 65535l } in
+      let t = create_and_handle_preface ~config () in
+      let body = response_body_of_get t in
+      let rec on_read _ ~off:_ ~len:_ =
+        schedule_read body ~on_eof:ignore ~on_read
+      in
+      schedule_read body ~on_eof:ignore ~on_read;
+      let padding = Bigstringaf.of_string ~off:0 ~len:4 "PPPP" in
+      List.concat_map
+        (fun _ ->
+           ignore
+             (read_wire t (data_frame_wire ~padding (String.make 16000 'a'))
+              : Bigstringaf.t);
+           match next_write_operation t with
+           | `Write iovecs ->
+             report_write_result t (`Ok (IOVec.lengthv iovecs));
+             List.map
+               (fun { Frame.frame_header; frame_payload } ->
+                  match frame_payload with
+                  | Frame.WindowUpdate n -> frame_header.stream_id, n
+                  | _ -> Alcotest.fail "Expected WINDOW_UPDATE frames only")
+               (parse_frames (Write_operation.iovecs_to_string iovecs))
+           | `Yield -> []
+           | `Close _ -> Alcotest.fail "Expected the writer to go on")
+        [ 1; 2; 3; 4 ]
+    in
+    let expected = window_updates Body.Reader.schedule_read in
+    Alcotest.(check bool) "Some WINDOW_UPDATE frames" true (expected <> []);
+    Alcotest.(check (list (pair int32 int32)))
+      "Same WINDOW_UPDATE frames"
+      expected
+      (window_updates Body.Reader.schedule_read_in_place)
+
+  (* The application closes the body from [on_read]: the rest of it is
+     dropped. *)
+  let test_read_in_place_close () =
+    let t = create_and_handle_preface () in
+    let body = response_body_of_get t in
+    let chunks = ref [] in
+    Body.Reader.schedule_read_in_place
+      body
+      ~on_eof:ignore
+      ~on_read:(fun bs ~off ~len ->
+        chunks := Bigstringaf.substring bs ~off ~len :: !chunks;
+        Body.Reader.close body);
+    ignore
+      (read_wire t (data_frame_wire "foo" ^ data_frame_wire "bar")
+       : Bigstringaf.t);
+    Alcotest.(check (list string)) "Chunks" [ "foo" ] !chunks;
+    Alcotest.(check bool) "Body closed" true (Body.Reader.is_closed body)
+
+  (* [on_read] raises: the stream fails, the connection goes on. *)
+  let test_read_in_place_raises () =
+    let t = create_and_handle_preface () in
+    let error = ref None in
+    let error_handler e = error := Some e in
+    let body = response_body_of_get ~error_handler t in
+    Body.Reader.schedule_read_in_place
+      body
+      ~on_eof:ignore
+      ~on_read:(fun _ ~off:_ ~len:_ -> failwith "on_read");
+    ignore (read_wire t (data_frame_wire "foo") : Bigstringaf.t);
+    (match !error with
+    | Some (`Exn (Failure _)) -> ()
+    | _ -> Alcotest.fail "Expected the error handler to get the exception");
+    let frames, lenv = flush_pending_writes t in
+    report_write_result t (`Ok lenv);
+    Alcotest.(check bool)
+      "The stream is reset"
+      true
+      (List.exists
+         (fun { Frame.frame_payload; _ } ->
+            match frame_payload with
+            | Frame.RSTStream Error_code.InternalError -> true
+            | _ -> false)
+         frames);
+    ready_to_read t
+
   let test_flow_control () =
     let t = create_and_handle_preface () in
     let request = Request.create ~scheme:"http" `GET "/" in
@@ -1377,7 +1644,7 @@ module Client_connection_tests = struct
       List.filter_map
         (fun Frame.{ frame_payload; _ } ->
            match frame_payload with
-           | Frame.Data bs -> Some (bs_to_string bs)
+           | Frame.Data payload -> Some (payload_view_to_string payload)
            | _ -> None)
         frames
     in
@@ -1631,6 +1898,40 @@ module Client_connection_tests = struct
     ; ( "reading the response body as it arrives"
       , `Quick
       , test_reading_response_body )
+    ; ( "a chunk of the response body kept after its read"
+      , `Quick
+      , test_kept_response_body_chunk )
+    ; ( "padded DATA frame, its padding in a later read"
+      , `Quick
+      , test_padded_data_split Body.Reader.schedule_read )
+    ; ( "padded DATA frame, its padding in a later read, read in place"
+      , `Quick
+      , test_padded_data_split Body.Reader.schedule_read_in_place )
+    ; "response body read in place", `Quick, test_read_in_place
+    ; ( "response body read in place, after it came"
+      , `Quick
+      , test_read_in_place_after_data )
+    ; ( "response body read in place, two frames in one read"
+      , `Quick
+      , test_read_in_place_two_frames ~again:false )
+    ; ( "response body read in place, two frames in one read, read again"
+      , `Quick
+      , test_read_in_place_two_frames ~again:true )
+    ; ( "response body read in place, END_STREAM"
+      , `Quick
+      , test_read_in_place_end ~trailers:false )
+    ; ( "response body read in place, trailers"
+      , `Quick
+      , test_read_in_place_end ~trailers:true )
+    ; ( "response body read in place, window updates"
+      , `Quick
+      , test_read_in_place_window_updates )
+    ; ( "response body read in place, closed by on_read"
+      , `Quick
+      , test_read_in_place_close )
+    ; ( "response body read in place, on_read raises"
+      , `Quick
+      , test_read_in_place_raises )
     ; "flow control", `Quick, test_flow_control
     ; ( "flow control -- can send empty data frame"
       , `Quick
