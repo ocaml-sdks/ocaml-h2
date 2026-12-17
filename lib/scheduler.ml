@@ -143,8 +143,9 @@ module Make (Streamd : StreamDescriptor) = struct
 
   type t = root node
 
-  (* TODO(anmonteiro): change according to SETTINGS_MAX_CONCURRENT_STREAMS? *)
-  let make_root ?(capacity = 65536) () =
+  (* The table starts small and grows with the number of streams: a table of
+   * 65,536 buckets took 512 KiB per connection. *)
+  let make_root ?(capacity = 64) () =
     Connection
       { t_last = 0
       ; children = PriorityQueue.empty

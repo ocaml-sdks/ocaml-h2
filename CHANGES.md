@@ -1,6 +1,8 @@
 Unreleased
 --------------
 
+- h2: the table of a connection's streams starts with 64 buckets instead of
+  65,536, which took 512 KiB per connection
 - h2: a write operation carries the frames of several streams, up to 64 KiB.
   The scheduler stopped at the first stream that wrote, so k streams with a
   message each took k write operations
