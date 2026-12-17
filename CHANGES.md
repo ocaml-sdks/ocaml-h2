@@ -1,6 +1,10 @@
 Unreleased
 --------------
 
+- h2: a change of `SETTINGS_INITIAL_WINDOW_SIZE` adjusts the windows of the
+  streams that are not closed. A closed stream stays in the table for some
+  reads, so a change that overflowed its window was a connection error or
+  not, depending on how the input had been read
 - h2: a frame larger than `SETTINGS_MAX_FRAME_SIZE` gives FRAME_SIZE_ERROR
   however the input is cut, and the frames that follow it are read. When
   its payload was all in the buffer, the frame was skipped but later reads
