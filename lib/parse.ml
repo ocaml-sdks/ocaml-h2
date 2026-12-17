@@ -501,6 +501,10 @@ module Reader = struct
     ; mutable closed : bool
       (* Whether the input source has left the building, indicating that no
          further input will be received. *)
+    ; mutable stopped : bool
+      (* Set on a connection error: the parse errors that follow it, in the
+         bytes already read, are not reported, and the reader asks for no more
+         input. *)
     ; parse_context : parse_context
       (* The current stream identifier being processed, in order to discern
          whether the error that needs to be assembled is a stream or connection
@@ -510,7 +514,12 @@ module Reader = struct
   type frame = parse_error t
 
   let create parser parse_context =
-    { parser; parse_state = Initial; closed = false; parse_context }
+    { parser
+    ; parse_state = Initial
+    ; closed = false
+    ; stopped = false
+    ; parse_context
+    }
 
   let create_parse_context max_frame_size =
     { frame_header = default_frame_header
@@ -657,6 +666,11 @@ module Reader = struct
     consumed
 
   let force_close t = t.closed <- true
+
+  let stop t =
+    t.closed <- true;
+    t.stopped <- true
+
   let fail_to_string marks err = String.concat " > " marks ^ ": " ^ err
 
   let next_from_error t ?(msg = "") error_code =
@@ -690,6 +704,7 @@ module Reader = struct
 
   let next t =
     match t.parse_state with
+    | _ when t.stopped -> `Close
     | Fail error ->
       (match error with
       | `Error e -> `Error e

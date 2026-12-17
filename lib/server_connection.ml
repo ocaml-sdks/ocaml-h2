@@ -141,7 +141,7 @@ let report_error t = function
        * The frames that follow, in the bytes already read, are not
        * processed: the reader closes now, not once the GOAWAY frame is
        * written. *)
-      if error <> Error_code.NoError then shutdown_reader t;
+      if error <> Error_code.NoError then Reader.stop t.reader;
       wakeup_writer t)
   | StreamError (stream_id, error) ->
     (match Scheduler.find t.streams stream_id with

@@ -4,7 +4,9 @@ Unreleased
 - h2: after a connection error, the frames that follow in the bytes already
   read are not processed (RFC 9113 §5.4.1): the reader closes at once, where
   it closed once the GOAWAY frame was written. A response, or a request,
-  that came in the same read as the error was processed
+  that came in the same read as the error was processed. A frame cut short
+  in those bytes no longer leaves the reader asking for more input after the
+  end of the input
 
 0.13.0 2024-09-04
 --------------

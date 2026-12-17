@@ -632,6 +632,24 @@ module Server_connection_tests = struct
       false
       !handler_called
 
+  let test_frame_cut_after_connection_error () =
+    (* A PING on a stream, a connection error, then a frame cut short by the
+     * end of the input, all read at once: the reader closes. *)
+    let t = create_and_handle_preface ~error_handler default_request_handler in
+    let wire =
+      "\x00\x00\x08\x06\x00\x00\x00\x00\x01"
+      ^ String.make 8 'p'
+      ^ "\x00\x00\x0a\x00\x00\x00\x00\x00\x01"
+      ^ "short"
+    in
+    let len = String.length wire in
+    ignore
+      (read_eof t (Bigstringaf.of_string wire ~off:0 ~len) ~off:0 ~len : int);
+    Alcotest.(check read_operation)
+      "Reader closed"
+      `Close
+      (next_read_operation t)
+
   let test_dependent_stream () =
     let t = create_and_handle_preface ~error_handler data_request_handler in
     let hpack_encoder = Hpack.Encoder.create 4096 in
@@ -1418,6 +1436,9 @@ module Server_connection_tests = struct
     ; ( "frames after a connection error, in the same read"
       , `Quick
       , test_frames_after_connection_error )
+    ; ( "a frame cut short after a connection error"
+      , `Quick
+      , test_frame_cut_after_connection_error )
     ; ( "flow control -- can send empty data frame"
       , `Quick
       , test_flow_control_can_send_empty_data_frame )
