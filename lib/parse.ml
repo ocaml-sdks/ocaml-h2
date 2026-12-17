@@ -34,16 +34,6 @@
 
 open Angstrom
 
-(* We use the tail-recursive variant of `skip_many` from
- * https://github.com/inhabitedtype/angstrom/pull/219 to avoid memory leaks in
- * long-running connections. The original `skip_many` can build up a list of
- * error handlers that may never be released. *)
-let skip_many p =
-  fix (fun m ->
-    p >>| (fun _ -> true) <|> return false >>= function
-    | true -> m
-    | false -> return ())
-
 let default_frame_header =
   { Frame.payload_length = 0
   ; flags = Flags.default_flags
@@ -113,6 +103,20 @@ let parse_frame_header =
    * that make up the frame header are, therefore, very important in order for
    * h2 not to return a FRAME_SIZE_ERROR. *)
   <* commit
+
+let frame_header_length = 9
+
+(* The frame header at [off] in [bs], which holds at least
+ * [frame_header_length] octets from there, as [parse_frame_header] reads
+ * it. *)
+let read_frame_header bs off =
+  let byte i = Char.code (Bigstringaf.unsafe_get bs (off + i)) in
+  { Frame.payload_length = parse_uint24 (byte 0) (byte 1) (byte 2)
+  ; frame_type = Frame.FrameType.parse (byte 3)
+  ; flags = byte 4
+  ; stream_id =
+      parse_stream_identifier (Bigstringaf.unsafe_get_int32_be bs (off + 5))
+  }
 
 let parse_padded_payload { Frame.payload_length; flags; _ } parser =
   if Flags.test_padded flags
@@ -368,6 +372,25 @@ let parse_go_away_frame { Frame.payload_length; stream_id; _ } =
       parse_error_code
       (take_bigstring (payload_length - 8))
 
+let window_update_payload stream_id uint =
+  (* From RFC7540§6.9:
+   *   The frame payload of a WINDOW_UPDATE frame is one reserved bit plus an
+   *   unsigned 31-bit integer indicating the number of octets that the sender
+   *   can transmit in addition to the existing flow-control window. *)
+  let window_size_increment = Util.clear_bit_int32 uint 31 in
+  if Int32.equal window_size_increment 0l
+  then
+    if
+      (* From RFC7540§6.9:
+       * A receiver MUST treat the receipt of a WINDOW_UPDATE frame with an
+       * flow-control window increment of 0 as a stream error (Section 5.4.2)
+       * of type PROTOCOL_ERROR; errors on the connection flow-control window
+       * MUST be treated as a connection error (Section 5.4.1). *)
+      Stream_identifier.is_connection stream_id
+    then connection_error ProtocolError "Window update must not be 0"
+    else stream_error ProtocolError stream_id
+  else Ok (Frame.WindowUpdate window_size_increment)
+
 let parse_window_update_frame { Frame.stream_id; payload_length; _ } =
   (* From RFC7540§6.9:
    *   A WINDOW_UPDATE frame with a length other than 4 octets MUST be treated
@@ -378,29 +401,7 @@ let parse_window_update_frame { Frame.stream_id; payload_length; _ } =
     connection_error
       FrameSizeError
       "WINDOW_UPDATE payload must be 4 octets in length"
-  else
-    lift
-      (fun uint ->
-         (* From RFC7540§6.9:
-          *   The frame payload of a WINDOW_UPDATE frame is one reserved bit
-          *   plus an unsigned 31-bit integer indicating the number of octets
-          *   that the sender can transmit in addition to the existing
-          *   flow-control window. *)
-         let window_size_increment = Util.clear_bit_int32 uint 31 in
-         if Int32.equal window_size_increment 0l
-         then
-           if
-             (* From RFC7540§6.9:
-              * A receiver MUST treat the receipt of a WINDOW_UPDATE frame
-              * with an flow-control window increment of 0 as a stream error
-              * (Section 5.4.2) of type PROTOCOL_ERROR; errors on the
-              * connection flow-control window MUST be treated as a connection
-              * error (Section 5.4.1). *)
-             Stream_identifier.is_connection stream_id
-           then connection_error ProtocolError "Window update must not be 0"
-           else stream_error ProtocolError stream_id
-         else Ok (Frame.WindowUpdate window_size_increment))
-      BE.any_int32
+  else lift (window_update_payload stream_id) BE.any_int32
 
 let parse_continuation_frame { Frame.payload_length; stream_id; _ } =
   if Stream_identifier.is_connection stream_id
@@ -439,8 +440,9 @@ let parse_frame_payload ({ Frame.frame_type; _ } as frame_header) =
     | Unknown typ -> parse_unknown_frame typ frame_header)
   <?> "frame_payload"
 
-let parse_frame parse_context =
-  parse_frame_header >>= fun ({ Frame.payload_length; _ } as frame_header) ->
+(* Records the frame whose header was just read, and says whether it is
+ * larger than allowed. *)
+let frame_too_large parse_context ({ Frame.payload_length; _ } as frame_header) =
   (* If we're parsing a new frame, we didn't yet send a stream error on it *)
   parse_context.did_report_stream_error <- false;
   parse_context.frame_header <- frame_header;
@@ -451,19 +453,62 @@ let parse_frame parse_context =
      *   exceeds the size defined in SETTINGS_MAX_FRAME_SIZE [...]
      *
      * h2 does unbuffered parsing, and the buffer the input comes in may be
-     * smaller than the frame: the parser stops at the frame header, whatever
+     * smaller than the frame: reading stops at the frame header, whatever
      * the buffer holds, and the reader skips the payload, in as many reads
-     * as it takes (see [Reader.read_with_more]). The header is committed, so
-     * that the failure is not taken back, and the reader starts skipping
-     * after it. *)
+     * as it takes (see [Reader.read_with_more]). The header counts as read
+     * (in [parse_frame], it is committed, so that the failure is not taken
+     * back), and the reader starts skipping after it. *)
     parse_context.remaining_bytes_to_skip <- payload_length;
-    commit *> fail "frame size")
-  else
-    lift
-      (function
-        | Ok frame_payload -> Ok { Frame.frame_header; frame_payload }
-        | Error e -> Error e)
-      (parse_frame_payload frame_header)
+    true)
+  else false
+
+let frame_of_payload frame_header = function
+  | Ok frame_payload -> Ok { Frame.frame_header; frame_payload }
+  | Error e -> Error e
+
+let parse_frame parse_context =
+  parse_frame_header >>= fun frame_header ->
+  if frame_too_large parse_context frame_header
+  then commit *> fail "frame size"
+  else lift (frame_of_payload frame_header) (parse_frame_payload frame_header)
+
+(* The frames that a connection carries the most of, read without Angstrom
+ * when their payload is all in [bs] from [off]; [None] for the others, which
+ * go through [parse_frame_payload]. *)
+let read_frame_payload
+      ({ Frame.frame_type; flags; stream_id; payload_length } as frame_header)
+      bs
+      ~off
+  =
+  match frame_type with
+  | Frame.FrameType.Data
+    when (not (Stream_identifier.is_connection stream_id))
+         && not (Flags.test_padded flags) ->
+    Some
+      (Ok
+         { Frame.frame_header
+         ; frame_payload = Data (Bigstringaf.copy bs ~off ~len:payload_length)
+         })
+  | Headers
+    when (not (Stream_identifier.is_connection stream_id))
+         && (not (Flags.test_padded flags))
+         && not (Flags.test_priority flags) ->
+    Some
+      (Ok
+         { Frame.frame_header
+         ; frame_payload =
+             Headers
+               ( Priority.default_priority
+               , Bigstringaf.copy bs ~off ~len:payload_length )
+         })
+  | WindowUpdate when payload_length = 4 ->
+    Some
+      (frame_of_payload
+         frame_header
+         (window_update_payload
+            stream_id
+            (Bigstringaf.unsafe_get_int32_be bs off)))
+  | _ -> None
 
 (* This is the client connection preface. *)
 let connection_preface =
@@ -497,10 +542,11 @@ module Reader = struct
 
   type 'error t =
     { parser : (unit, 'error) result Angstrom.t
-    ; frames : (unit, 'error) result Angstrom.t
-      (* The frames after the connection preface: where parsing resumes
-       * after the payload of a frame too large was skipped. *)
+    ; frame_handler : (Frame.t, Error.t) result -> unit
+      (* Called on each frame after the connection preface. *)
     ; mutable started : bool
+      (* Whether the connection preface was read: the frames that follow are
+       * read by [read_frames]. *)
     ; mutable parse_state : 'error parse_state
       (* The state of the parse for the current request *)
     ; mutable closed : bool
@@ -514,9 +560,9 @@ module Reader = struct
 
   type frame = parse_error t
 
-  let create parser frames parse_context =
+  let create parser frame_handler parse_context =
     { parser
-    ; frames
+    ; frame_handler
     ; started = false
     ; parse_state = Initial
     ; closed = false
@@ -571,20 +617,16 @@ module Reader = struct
         frame_handler
     =
     let parse_context = create_parse_context max_frame_size in
-    let frames =
-      skip_many (parse_frame parse_context <* commit >>| frame_handler)
-      >>| fun () -> Ok ()
-    in
     let parser =
-      preface_parser parse_context <* commit >>= function
+      preface_parser parse_context <* commit >>| function
       | Ok (frame, settings_list) ->
         preface_handler frame settings_list;
         (* After having received a valid connection preface, we can start
          * reading other frames now. *)
-        frames
-      | Error _ as error -> return error
+        Ok ()
+      | Error _ as error -> error
     in
-    create parser frames parse_context
+    create parser frame_handler parse_context
 
   let client_frames preface_handler frame_handler =
     connection_preface_and_frames
@@ -640,6 +682,68 @@ module Reader = struct
     | Partial { committed = 0; continue } -> t.parse_state <- Partial continue
     | Partial _ | Fail _ -> assert false
 
+  (* The payload of a frame, from the input that follows its header, with
+   * Angstrom: the number of octets read, and the state of the reader as
+   * [transition] leaves it. *)
+  let read_payload t frame_header bs ~off ~len more =
+    let parser =
+      parse_frame_payload frame_header >>| fun payload ->
+      t.frame_handler (frame_of_payload frame_header payload);
+      Ok ()
+    in
+    match AU.parse parser with
+    | AU.Partial { continue; _ } -> transition t (continue bs ~off ~len more)
+    | state -> transition t state
+
+  (* The frames after the connection preface, from a frame boundary in
+   * [Initial]: returns [consumed] plus the number of octets read. Frame
+   * headers are read here, and the payloads that [read_frame_payload] reads
+   * when they are all in the input; the others go to Angstrom
+   * ([read_payload]). Reading stops at the end of the input or of a frame
+   * header (in [Initial]), at a frame larger than allowed ([Fail]), or where
+   * Angstrom needs more input ([Partial]) or fails ([Fail]). *)
+  let rec read_frames t bs ~off ~len more consumed =
+    if len < frame_header_length
+    then consumed
+    else
+      let frame_header = read_frame_header bs off in
+      let consumed = consumed + frame_header_length in
+      if frame_too_large t.parse_context frame_header
+      then (
+        t.parse_state <- Fail (`Error_code Error_code.FrameSizeError);
+        consumed)
+      else
+        let off = off + frame_header_length
+        and len = len - frame_header_length
+        and payload_length = frame_header.payload_length in
+        let frame =
+          if payload_length <= len
+          then read_frame_payload frame_header bs ~off
+          else None
+        in
+        match frame with
+        | Some frame ->
+          t.frame_handler frame;
+          read_frames
+            t
+            bs
+            ~off:(off + payload_length)
+            ~len:(len - payload_length)
+            more
+            (consumed + payload_length)
+        | None ->
+          let read = read_payload t frame_header bs ~off ~len more in
+          (match t.parse_state with
+          | Initial ->
+            read_frames
+              t
+              bs
+              ~off:(off + read)
+              ~len:(len - read)
+              more
+              (consumed + read)
+          | Fail _ | Partial _ -> consumed + read)
+
   let rec read_with_more t bs ~off ~len more =
     let consumed =
       match t.parse_state with
@@ -665,13 +769,25 @@ module Reader = struct
               ~len:(len - remaining_bytes)
               more)
         else 0
+      | Initial when t.started -> read_frames t bs ~off ~len more 0
       | Initial ->
-        (* Once the connection preface is read, parsing resumes with the
-         * frames. *)
-        start t (AU.parse (if t.started then t.frames else t.parser));
+        start t (AU.parse t.parser);
         t.started <- true;
         read_with_more t bs ~off ~len more
-      | Partial continue -> transition t (continue bs more ~off ~len)
+      | Partial continue ->
+        let consumed = transition t (continue bs more ~off ~len) in
+        (match t.parse_state with
+        | Initial ->
+          (* The connection preface, or the payload of a frame, ends in this
+           * input: the frames that follow it are read. *)
+          read_frames
+            t
+            bs
+            ~off:(off + consumed)
+            ~len:(len - consumed)
+            more
+            consumed
+        | Fail _ | Partial _ -> consumed)
     in
     (match more with Complete -> t.closed <- true | Incomplete -> ());
     consumed

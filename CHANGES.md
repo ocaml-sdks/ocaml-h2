@@ -1,6 +1,13 @@
 Unreleased
 --------------
 
+- h2: the reader reads each frame header after the connection preface
+  itself, and the payload of a DATA or HEADERS frame without padding or
+  priority, or of a WINDOW_UPDATE frame, when the input holds all of it.
+  Other payloads still go through the Angstrom parsers. Reading a frame went
+  through several Angstrom combinators and allocated about 240 words; a
+  small DATA or HEADERS frame now allocates about 35, in about a third of the
+  time
 - h2: a frame larger than `SETTINGS_MAX_FRAME_SIZE` gives FRAME_SIZE_ERROR
   however the input is cut, and the frames that follow it are read. When
   its payload was all in the buffer, the frame was skipped but later reads
