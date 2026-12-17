@@ -4558,6 +4558,83 @@ module Client_connection_tests = struct
          frames);
     writer_yielded t
 
+  (* The request body's buffer comes from the configuration; a write larger
+   * than the buffer still goes out whole. *)
+  let test_request_body_larger_than_buffer () =
+    let config = { Config.default with request_body_buffer_size = 16 } in
+    let t = create_and_handle_preface ~config () in
+    let request = Request.create ~scheme:"http" `POST "/" in
+    let body =
+      Client_connection.request
+        t
+        request
+        ~flush_headers_immediately:true
+        ~error_handler:default_error_handler
+        ~response_handler:(fun _ _ -> ())
+    in
+    flush_request t;
+    let payload =
+      String.init 100 (fun i -> Char.chr (Char.code 'a' + (i mod 26)))
+    in
+    Body.Writer.write_string body payload;
+    let frames, lenv = flush_pending_writes t in
+    report_write_result t (`Ok lenv);
+    Alcotest.(check (list string))
+      "The 100 bytes in one DATA frame"
+      [ payload ]
+      (List.map
+         (function
+           | { Frame.frame_payload = Frame.Data bs; _ } -> bs_to_string bs
+           | _ -> Alcotest.fail "Expected a DATA frame")
+         frames)
+
+  (* Trailers are decoded in a buffer sized from their HEADERS frame. *)
+  let test_trailers () =
+    let t = create_and_handle_preface () in
+    let request = Request.create ~scheme:"http" `GET "/" in
+    let trailers = ref None in
+    let body =
+      Client_connection.request
+        t
+        request
+        ~flush_headers_immediately:true
+        ~trailers_handler:(fun headers -> trailers := Some headers)
+        ~error_handler:default_error_handler
+        ~response_handler:(fun _ body ->
+          Body.Reader.schedule_read
+            body
+            ~on_eof:ignore
+            ~on_read:(fun _ ~off:_ ~len:_ -> ()))
+    in
+    Body.Writer.close body;
+    flush_request t;
+    let hpack_encoder = Hpack.Encoder.create 4096 in
+    read_response
+      t
+      hpack_encoder
+      ~flags:Flags.(default_flags |> set_end_header)
+      (Response.create `OK);
+    read_frames
+      t
+      [ { Frame.frame_header =
+            { payload_length = 0
+            ; stream_id = 1l
+            ; flags = Flags.(default_flags |> set_end_stream |> set_end_header)
+            ; frame_type = Headers
+            }
+        ; frame_payload =
+            Frame.Headers
+              ( Priority.default_priority
+              , encode_headers
+                  hpack_encoder
+                  (Headers.of_list [ "grpc-status", "0" ]) )
+        }
+      ];
+    Alcotest.(check (option (list (pair string string))))
+      "Trailers"
+      (Some [ "grpc-status", "0" ])
+      (Option.map Headers.to_list !trailers)
+
   let suite =
     [ "initial reader state", `Quick, test_initial_reader_state
     ; "set up client connection", `Quick, test_set_up_connection
@@ -4781,6 +4858,10 @@ module Client_connection_tests = struct
     ; ( "several streams in one write operation"
       , `Quick
       , test_several_streams_in_one_write )
+    ; ( "request body larger than its buffer"
+      , `Quick
+      , test_request_body_larger_than_buffer )
+    ; "trailers", `Quick, test_trailers
     ]
 end
 

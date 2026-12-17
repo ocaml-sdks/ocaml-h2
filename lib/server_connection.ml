@@ -563,6 +563,15 @@ let process_first_headers_block t frame_header stream headers_block =
     flags
     headers_block
 
+(* The size of the buffer in which a block of trailers is decoded, from the
+ * fragment in the HEADERS frame, as for the first block: Angstrom's default
+ * is 4 KiB. The fragment can be empty, the block coming in CONTINUATION
+ * frames; Angstrom wants a buffer of at least one byte, and cannot grow a
+ * buffer of one byte, as it multiplies its size by 3/2. *)
+let trailers_buffer_size flags headers_block =
+  let len = Bigstringaf.length headers_block in
+  max 2 (if Flags.test_end_header flags then len else 2 * len)
+
 let process_trailer_headers t stream active_stream frame_header headers_block =
   let (Scheduler.Stream { descriptor = reqd; _ }) = stream in
   let { Frame.stream_id; flags; _ } = frame_header in
@@ -579,7 +588,9 @@ let process_trailer_headers t stream active_stream frame_header headers_block =
   else
     let partial_headers =
       { Stream.parse_state =
-          AB.parse (Hpack.Decoder.decode_headers t.hpack_decoder)
+          AB.parse
+            ~initial_buffer_size:(trailers_buffer_size flags headers_block)
+            (Hpack.Decoder.decode_headers t.hpack_decoder)
           (* obviously true at this point. *)
       ; end_stream
       }
