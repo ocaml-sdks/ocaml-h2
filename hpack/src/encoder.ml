@@ -97,7 +97,8 @@ let create =
   in
   fun capacity ->
     let size = min capacity max_size in
-    let lookup_table = HeaderFieldsTbl.create size in
+    (* One binding per name in the table: at most [size / 32]. *)
+    let lookup_table = HeaderFieldsTbl.create (size / 32) in
     { table = Dynamic_table.create ~on_evict:(on_evict lookup_table) size
     ; lookup_table
     ; next_seq = 0

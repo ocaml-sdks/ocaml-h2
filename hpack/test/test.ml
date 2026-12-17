@@ -562,6 +562,37 @@ let test_huffman_every_byte () =
     | _ -> Alcotest.fail "one header expected"
   done
 
+(* The dynamic tables start with room for the entries that their initial size
+   can hold; a smaller size evicts. *)
+let test_table_growth () =
+  let hs =
+    List.init 600 (fun i ->
+      { name = Printf.sprintf "x-h%d" i
+      ; value = string_of_int i
+      ; sensitive = false
+      })
+  in
+  let check msg decoded =
+    List.iter2
+      (fun h1 h2 -> Alcotest.(check header_testable msg h1 h2))
+      hs
+      decoded
+  in
+  let encoder = Encoder.create 4096 in
+  Encoder.set_capacity encoder 65536;
+  let decoder = Decoder.create 65536 in
+  let first = encode_headers encoder hs in
+  check "First block" (decode_headers decoder 65536 first);
+  (* The encoder keeps its table to 4,096 bytes, whatever the decoder allows:
+     its table does not grow here. *)
+  let second = encode_headers encoder hs in
+  check "Second block" (decode_headers decoder 65536 second);
+  Encoder.set_capacity encoder 1024;
+  let third = encode_headers encoder hs in
+  check "Third block, smaller table" (decode_headers decoder 1024 third);
+  let fourth = encode_headers encoder hs in
+  check "Fourth block, smaller table" (decode_headers decoder 1024 fourth)
+
 let () =
   let fixtures_dir = "hpack-test-case" in
   let raw_data_dir = Filename.concat fixtures_dir "raw-data" in
@@ -599,5 +630,6 @@ let () =
        ; "Integers too long", `Quick, test_long_integers
        ; "Damaged blocks", `Quick, test_damaged_blocks
        ; "Huffman's code, every byte", `Quick, test_huffman_every_byte
+       ; "Dynamic tables that grow and shrink", `Quick, test_table_growth
        ] )
     :: suites)

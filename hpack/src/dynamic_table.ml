@@ -61,7 +61,9 @@ let default_entry = "", "", 32
 let default_evict = Sys.opaque_identity (fun _ -> ())
 
 let create ?(on_evict = default_evict) max_size =
-  let capacity = max 256 max_size in
+  (* Each entry takes at least 32 bytes of [max_size]: the table holds at most
+   * [max_size / 32] entries. The array grows if [set_capacity] allows more. *)
+  let capacity = max 1 (max_size / 32) in
   { entries = Array.make capacity default_entry
   ; length = 0
   ; offset = 0

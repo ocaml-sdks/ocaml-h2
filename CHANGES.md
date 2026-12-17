@@ -1,6 +1,10 @@
 Unreleased
 --------------
 
+- hpack: a dynamic table starts with room for the entries its size can hold,
+  one per 32 bytes, and the encoder's table of names with as many buckets.
+  Both were sized one per byte: 96 KiB of the OCaml heap per HTTP/2
+  connection at the default 4,096 bytes
 - h2 (client): the buffer of a request body is `request_body_buffer_size`
   bytes, 4 KiB by default, where it was the peer's
   `SETTINGS_MAX_FRAME_SIZE`, up to 16 MiB. It grows if a write needs more
