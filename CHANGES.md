@@ -7,6 +7,10 @@ Unreleased
   could give a FRAME_SIZE_ERROR of their own; a read that held the end of
   the payload and the next frame hit `assert false`; and parsing resumed
   with the connection preface, so the next frame was refused
+- h2: in the client, an error that the bytes given with the end of the input
+  hold, such as a frame too large, is reported as it would be had the bytes
+  come before the end, rather than hidden by the end's PROTOCOL_ERROR
+  ("unexpected eof"); a frame cut short by the end still gives the latter
 
 0.13.0 2024-09-04
 --------------
