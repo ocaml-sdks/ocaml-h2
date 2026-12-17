@@ -1,3 +1,9 @@
+Unreleased
+--------------
+
+- h2: the table of a connection's streams starts with 64 buckets instead of
+  65,536, which took 512 KiB per connection
+
 0.13.0 2024-09-04
 --------------
 
