@@ -788,6 +788,19 @@ let process_data_frame
                 Stream.finish_stream descriptor Finished;
                 if len > 0 && not (Writer.is_closed t.writer)
                 then send_window_update t t.streams (Int32.of_int len));
+            (* From RFC7540§6.1 & §6.9:
+             *   Padding (including the Pad Length field) counts against both
+             *   flow-control windows, but is stripped during frame parsing and
+             *   never delivered to the application's `done_reading` callback.
+             *   Credit those bytes back immediately so padded DATA frames do
+             *   not permanently drain the connection or stream receive
+             *   windows. *)
+            let padding_len = payload_length - len in
+            if padding_len > 0 && not (Writer.is_closed t.writer)
+            then (
+              let padding_len32 = Int32.of_int padding_len in
+              send_window_update t t.streams padding_len32;
+              if not end_stream then send_window_update t stream padding_len32);
             (* From RFC7540§6.9.1:
              *   The receiver of a frame sends a WINDOW_UPDATE frame as it
              *   consumes data and frees up space in flow-control windows.

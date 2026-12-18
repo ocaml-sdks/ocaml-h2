@@ -1,6 +1,9 @@
 Unreleased
 --------------
 
+- h2 (server): immediately credit back flow-control window for padding bytes
+  (and the Pad Length field) in padded `DATA` frames, which are stripped during
+  frame parsing and never passed to `done_reading`
 - h2 (server): do not prematurely close an open stream as `Finished` on
   receiving trailing `HEADERS`; move it to `HalfClosed` when the server has
   not responded yet (or `Finished` once the response is complete) only after
