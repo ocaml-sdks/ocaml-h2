@@ -1,3 +1,9 @@
+Unreleased
+----------
+
+- h2: support sending 1xx informational responses (e.g. `100 Continue`) on the
+  server before the final response
+
 0.13.0 2024-09-04
 --------------
 
