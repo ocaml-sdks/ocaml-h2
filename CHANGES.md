@@ -1,3 +1,12 @@
+Unreleased
+--------------
+
+- h2 (server): do not prematurely close an open stream as `Finished` on
+  receiving trailing `HEADERS`; move it to `HalfClosed` when the server has
+  not responded yet (or `Finished` once the response is complete) only after
+  valid trailers finish decoding, allowing `CONTINUATION` trailers and
+  responses sent after request trailers
+
 0.13.0 2024-09-04
 --------------
 
