@@ -2472,6 +2472,110 @@ module Server_connection_tests = struct
       [ "x-checksum", "abc" ]
       trailers
 
+  let test_graceful_goaway () =
+    let reqds = ref [] in
+    let t =
+      create_and_handle_preface ~error_handler (fun reqd ->
+        reqds := reqd :: !reqds)
+    in
+    let hpack_encoder = Hpack.Encoder.create 4096 in
+    let send_req stream_id =
+      let writer = Serialize.Writer.create 0x400 in
+      let frame_info =
+        Writer.make_frame_info
+          ~flags:Flags.(default_flags |> set_end_stream)
+          stream_id
+      in
+      Serialize.Writer.write_request_headers
+        writer
+        hpack_encoder
+        ~priority:Priority.default_priority
+        frame_info
+        (Request.create ~scheme:"http" `GET "/");
+      read_string
+        t
+        (Faraday.serialize_to_string (Serialize.Writer.faraday writer))
+    in
+    send_req 1l;
+    Alcotest.(check int) "Stream 1 accepted" 1 (List.length !reqds);
+    Server_connection.goaway t;
+    (match next_write_operation t with
+    | `Write iovecs ->
+      let frames = parse_frames (Write_operation.iovecs_to_string iovecs) in
+      Alcotest.(check (list int))
+        "GOAWAY frame written"
+        [ Frame.FrameType.serialize Frame.FrameType.GoAway ]
+        (List.map
+           (fun Frame.{ frame_header = { frame_type; _ }; _ } ->
+              Frame.FrameType.serialize frame_type)
+           frames);
+      report_write_result t (`Ok (IOVec.lengthv iovecs))
+    | _ -> Alcotest.fail "Expected GOAWAY write");
+    (* New stream 3 after GOAWAY is refused with RST_STREAM(REFUSED_STREAM). *)
+    send_req 3l;
+    Alcotest.(check int)
+      "Stream 3 not delivered to handler"
+      1
+      (List.length !reqds);
+    (match next_write_operation t with
+    | `Write iovecs ->
+      let frames = parse_frames (Write_operation.iovecs_to_string iovecs) in
+      let rst =
+        List.exists
+          (fun Frame.{ frame_header = { stream_id; _ }; frame_payload } ->
+             stream_id = 3l
+             &&
+             match frame_payload with
+             | Frame.RSTStream Error_code.RefusedStream -> true
+             | _ -> false)
+          frames
+      in
+      Alcotest.(check bool) "Stream 3 refused with REFUSED_STREAM" true rst;
+      report_write_result t (`Ok (IOVec.lengthv iovecs))
+    | _ -> Alcotest.fail "Expected RST_STREAM write");
+    (* Stream 1 can still complete its response normally. *)
+    Reqd.respond_with_string (List.hd !reqds) (Response.create `OK) "done";
+    (match next_write_operation t with
+    | `Write iovecs ->
+      let frames = parse_frames (Write_operation.iovecs_to_string iovecs) in
+      Alcotest.(check (list int))
+        "Stream 1 finishes with HEADERS and DATA"
+        (List.map Frame.FrameType.serialize Frame.FrameType.[ Headers; Data ])
+        (List.map
+           (fun Frame.{ frame_header = { frame_type; _ }; _ } ->
+              Frame.FrameType.serialize frame_type)
+           frames);
+      report_write_result t (`Ok (IOVec.lengthv iovecs))
+    | _ -> Alcotest.fail "Expected stream 1 response write");
+    (* Once all active streams complete and flush, the connection shuts down. *)
+    (match next_write_operation t with
+    | `Close _ -> ()
+    | _ -> Alcotest.fail "Expected connection to close after last stream");
+    Alcotest.(check bool) "Connection is closed" true (is_closed t)
+
+  let test_graceful_goaway_idle () =
+    let t = create (fun _ -> Alcotest.fail "unexpected request") in
+    handle_preface t;
+    goaway t;
+    (match next_write_operation t with
+    | `Write iovecs ->
+      let frames = parse_frames (Write_operation.iovecs_to_string iovecs) in
+      let goaway_ok =
+        List.exists
+          (fun Frame.{ frame_payload; _ } ->
+             match frame_payload with
+             | Frame.GoAway (0l, Error_code.NoError, _) -> true
+             | _ -> false)
+          frames
+      in
+      Alcotest.(check bool) "Idle GOAWAY(0, NO_ERROR) sent" true goaway_ok;
+      report_write_result t (`Ok (IOVec.lengthv iovecs))
+    | _ -> Alcotest.fail "Expected GOAWAY write");
+    (match next_write_operation t with
+    | `Close _ -> ()
+    | _ -> Alcotest.fail "Expected idle connection to close after GOAWAY");
+    Alcotest.(check bool) "Idle connection is closed" true (is_closed t)
+
   (* TODO: test graceful shutdown, allowing lower numbered streams to
      complete. *)
   (* Frame type, stream and END_STREAM flag of each frame. *)
@@ -3007,6 +3111,12 @@ module Server_connection_tests = struct
     ; ( "Reqd.request_trailers exposes received request trailers"
       , `Quick
       , test_request_trailers_accessor )
+    ; ( "graceful GOAWAY refuses new streams and lets active streams finish"
+      , `Quick
+      , test_graceful_goaway )
+    ; ( "graceful GOAWAY on idle connection closes after flushing GOAWAY"
+      , `Quick
+      , test_graceful_goaway_idle )
     ]
 end
 

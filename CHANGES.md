@@ -1,6 +1,9 @@
 Unreleased
 --------------
 
+- h2 (server): add `Server_connection.goaway` for graceful shutdown (`NO_ERROR`,
+  refusing new streams with `REFUSED_STREAM` while letting in-flight streams
+  finish) and explicit error `GOAWAY` frames (e.g. `ENHANCE_YOUR_CALM`)
 - h2 (server): expose received request trailers via `Reqd.request_trailers`
 - h2 (server): do not treat a second `HEADERS` frame on a stream whose initial
   `HEADERS` failed validation (`Open FullHeaders`) as trailers, avoiding an
