@@ -1584,6 +1584,56 @@ module Client_connection_tests = struct
       ~on_eof:(fun () -> did_eof := true);
     Alcotest.(check bool) "on_eof called" true !did_eof
 
+  (* A stream error after the response's headers reaches the error handler
+     before the end of the body reaches a read that waits: the body does not
+     look as if it had ended well. Here, the trailers that come after a DATA
+     frame do not end the stream, which makes the response malformed. *)
+  let test_stream_error_before_body_end () =
+    let t = create_and_handle_preface () in
+    let events = ref [] in
+    let event e = events := e :: !events in
+    let body = ref None in
+    let response_handler _response response_body = body := Some response_body in
+    let request_body =
+      Client_connection.request
+        t
+        (Request.create ~scheme:"http" `GET "/")
+        ~flush_headers_immediately:true
+        ~error_handler:(function
+          | `Malformed_response _ -> event "error" | _ -> event "other error")
+        ~response_handler
+    in
+    flush_request t;
+    Body.Writer.close request_body;
+    let _, lenv = flush_pending_writes t in
+    report_write_result t (`Ok lenv);
+    writer_yielded t;
+    let hpack_encoder = Hpack.Encoder.create 4096 in
+    read_response
+      t
+      hpack_encoder
+      ~flags:Flags.(default_flags |> set_end_header)
+      (Response.create `OK);
+    let body = Option.get !body in
+    read_response_body t "foo" ~flags:Flags.default_flags;
+    Body.Reader.schedule_read
+      body
+      ~on_read:(fun _ ~off:_ ~len:_ -> event "read")
+      ~on_eof:(fun () -> event "eof");
+    Body.Reader.schedule_read
+      body
+      ~on_read:(fun _ ~off:_ ~len:_ -> event "read")
+      ~on_eof:(fun () -> event "eof");
+    read_response
+      t
+      hpack_encoder
+      ~flags:Flags.(default_flags |> set_end_header)
+      (Response.create ~headers:(Headers.of_list [ "x-trailer", "1" ]) `OK);
+    Alcotest.(check (list string))
+      "The error comes before the end of the body"
+      [ "read"; "error"; "eof" ]
+      (List.rev !events)
+
   let suite =
     [ "initial reader state", `Quick, test_initial_reader_state
     ; "set up client connection", `Quick, test_set_up_connection
@@ -1648,6 +1698,9 @@ module Client_connection_tests = struct
     ; ( "schedule read when data is already available"
       , `Quick
       , test_schedule_read_with_data_available )
+    ; ( "a stream error before the end of the body"
+      , `Quick
+      , test_stream_error_before_body_end )
     ]
 end
 

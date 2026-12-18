@@ -109,11 +109,13 @@ let close_stream (t : t) =
 let _report_error (t : t) ?response_body (error : error) error_code =
   match t.error_code with
   | No_error ->
+    t.error_code <- Stream.error_to_code error error_code;
+    (* The error handler first: closing the body calls the [on_eof] of a read
+     * that waits, which would otherwise see a body that ended well. *)
+    t.error_handler error;
     (match response_body with
     | Some response_body -> Body.Reader.close response_body
-    | None -> ());
-    t.error_code <- Stream.error_to_code error error_code;
-    t.error_handler error
+    | None -> ())
   | Exn _ | Other _ ->
     (* Already handling error.
      * TODO(anmonteiro): Log a message when we add Logs support *)
