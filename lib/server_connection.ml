@@ -73,6 +73,7 @@ type t =
     (* Keep track of number of SETTINGS frames that we sent and for which
      * we haven't eceived an acknowledgment from the client. *)
   ; mutable unacked_settings : int
+  ; mutable draining : bool
   ; mutable did_send_go_away : bool
     (* From RFC7540§4.3:
      *   Header compression is stateful. One compression context and one
@@ -154,6 +155,31 @@ let report_connection_error t ?(reason = "") error =
 let report_stream_error t stream_id error =
   report_error t (StreamError (stream_id, error))
 
+let goaway ?(error = Error_code.NoError) ?(reason = "") t =
+  match error with
+  | Error_code.NoError ->
+    if (not t.draining) && not t.did_send_go_away
+    then (
+      t.draining <- true;
+      let frame_info =
+        Writer.make_frame_info
+          ~max_frame_size:t.settings.max_frame_size
+          Stream_identifier.connection
+      in
+      let debug_data =
+        Bigstringaf.of_string ~off:0 ~len:(String.length reason) reason
+      in
+      Writer.write_go_away
+        t.writer
+        frame_info
+        ~debug_data
+        ~last_stream_id:t.max_client_stream_id
+        Error_code.NoError;
+      if t.current_client_streams = 0
+      then Writer.flush t.writer (fun _reason -> shutdown t);
+      wakeup_writer t)
+  | _ -> report_connection_error t ~reason error
+
 let set_error_and_handle ?request t stream error error_code =
   assert (request = None);
   Reqd.report_error stream error error_code;
@@ -167,12 +193,14 @@ let report_exn t exn =
 
 let on_close_stream t id ~active closed =
   if active
-  then
+  then (
     (* From RFC7540§5.1.2:
      *   Streams that are in the "open" state or in either of the "half-closed"
      *   states count toward the maximum number of streams that an endpoint is
      *   permitted to open. *)
     t.current_client_streams <- t.current_client_streams - 1;
+    if t.draining && t.current_client_streams = 0
+    then Writer.flush t.writer (fun _reason -> shutdown t));
   Scheduler.mark_for_removal t.streams id closed
 
 let send_window_update : type a.
@@ -364,27 +392,33 @@ let handle_headers_block
     match parse_state' with
     | Done (_, Ok headers) ->
       if not is_trailers
-      then (
-        (* Note:
-         *   the highest stream identifier that the server has seen is set here
-         *   (as opposed to when the stream was first opened - when handling
-         *   the first HEADERS frame) because it refers to the highest stream
-         *   identifier that the server will process.
-         *
-         * From RFC7540§6.8:
-         *   The last stream identifier in the GOAWAY frame contains the
-         *   highest-numbered stream identifier for which the sender of the
-         *   GOAWAY frame might have taken some action on or might yet take
-         *   action on. All streams up to and including the identified stream
-         *   might have been processed in some way. *)
-        t.max_client_stream_id <- reqd.Stream.id;
-        (* `handle_headers` will take care of transitioning the stream state *)
-        handle_headers
-          t
-          ~end_stream:partial_headers.end_stream
-          stream
-          active_stream
-          headers)
+      then
+        if t.draining
+        then (
+          t.current_client_streams <- t.current_client_streams + 1;
+          report_stream_error t reqd.Stream.id Error_code.RefusedStream)
+        else (
+          (* Note:
+           *   the highest stream identifier that the server has seen is set here
+           *   (as opposed to when the stream was first opened - when handling
+           *   the first HEADERS frame) because it refers to the highest stream
+           *   identifier that the server will process.
+           *
+           * From RFC7540§6.8:
+           *   The last stream identifier in the GOAWAY frame contains the
+           *   highest-numbered stream identifier for which the sender of the
+           *   GOAWAY frame might have taken some action on or might yet take
+           *   action on. All streams up to and including the identified stream
+           *   might have been processed in some way. *)
+          t.max_client_stream_id <- reqd.Stream.id;
+          (* `handle_headers` will take care of transitioning the stream
+             state *)
+          handle_headers
+            t
+            ~end_stream:partial_headers.end_stream
+            stream
+            active_stream
+            headers)
       else if Headers.trailers_valid headers
       then (
         Reqd.deliver_trailer_headers reqd headers;
@@ -1236,6 +1270,7 @@ let create_generic ~h2c ~config ~error_handler request_handler =
       ; max_client_stream_id = 0l
       ; max_pushed_stream_id = 0l
       ; receiving_headers_for_stream = None
+      ; draining = false
       ; did_send_go_away = false
       ; unacked_settings = 0
       ; hpack_encoder = Hpack.Encoder.(create settings.header_table_size)

@@ -795,6 +795,16 @@ module Server_connection : sig
 
   val shutdown : t -> unit
 
+  val goaway : ?error:Error_code.t -> ?reason:string -> t -> unit
+  (** [goaway ?error ?reason t] sends a GOAWAY frame to the client.
+      When [error] is [Error_code.NoError] (the default), this initiates a
+      graceful shutdown: streams already opened continue to completion, new
+      streams initiated by the client are refused with [REFUSED_STREAM], and
+      the connection shuts down once all active streams and buffered frames
+      have been flushed. When [error] is any other error code, this reports a
+      connection error and closes the connection once the GOAWAY frame is
+      flushed. *)
+
   (**/**)
 end
 

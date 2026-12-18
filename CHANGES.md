@@ -1,3 +1,10 @@
+Unreleased
+----------
+
+- h2 (server): add `Server_connection.goaway` for graceful shutdown (`NO_ERROR`,
+  refusing new streams with `REFUSED_STREAM` while letting in-flight streams
+  finish) and explicit error `GOAWAY` frames (e.g. `ENHANCE_YOUR_CALM`)
+
 0.13.0 2024-09-04
 --------------
 
