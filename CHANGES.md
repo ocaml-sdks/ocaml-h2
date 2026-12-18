@@ -251,6 +251,11 @@ Unreleased
   hold, such as a frame too large, is reported as it would be had the bytes
   come before the end, rather than hidden by the end's PROTOCOL_ERROR
   ("unexpected eof"); a frame cut short by the end still gives the latter
+- h2: in the client, a stream error after the response's headers, such as
+  trailers that are malformed or that do not end the stream, calls the
+  request's error handler before it closes the response body. A read that
+  waited got `on_eof` first, as if the body had ended well, so a body cut
+  short looked whole, or malformed trailers were dropped without an error
 
 0.13.0 2024-09-04
 --------------
