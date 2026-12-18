@@ -286,16 +286,15 @@ let handle_headers t ~end_stream stream active_stream headers =
        *   closing or resetting the stream. *)
       set_error_and_handle t reqd `Bad_request ProtocolError
     | `Valid (meth, path, scheme) ->
-      (* Note: we don't need to check for `end_stream` flag + a non-zero body
-       * length, as the spec allows for non-zero content-length headers and no
-       * DATA frames.
-       *
-       * From RFC7540§8.1.2.6:
-       *   A response that is defined to have no payload, as described in
-       *   [RFC7230], Section 3.3.2, can have a non-zero content-length header
-       *   field, even though no content is included in DATA frames. *)
+      (* From RFC9113§8.1.1:
+       *   A request or response is also malformed if the value of a
+       *   content-length header field does not equal the sum of the DATA frame
+       *   payload lengths that form the content, unless the message is defined
+       *   as having no content. *)
       (match Message.body_length headers with
       | `Error e -> set_error_and_handle t reqd e ProtocolError
+      | `Fixed len when end_stream && Int64.compare len 0L > 0 ->
+        set_error_and_handle t reqd `Bad_request ProtocolError
       | `Fixed _ | `Unknown ->
         let request =
           Request.create
@@ -386,10 +385,22 @@ let handle_headers_block
           active_stream
           headers)
       else if Headers.trailers_valid headers
-      then (
-        Reqd.deliver_trailer_headers reqd headers;
-        let request_body = Reqd.request_body reqd in
-        Body.Reader.close request_body)
+      then
+        let short_body =
+          match reqd.state with
+          | Active (Open (ActiveMessage request_info), _) ->
+            (match Message.body_length request_info.request.headers with
+            | `Fixed len ->
+              Int64.compare request_info.request_body_bytes len < 0
+            | `Unknown | `Error _ -> false)
+          | _ -> false
+        in
+        if short_body
+        then set_error_and_handle t reqd `Bad_request ProtocolError
+        else (
+          Reqd.deliver_trailer_headers reqd headers;
+          let request_body = Reqd.request_body reqd in
+          Body.Reader.close request_body)
       else
         (* From RFC7540§8.1.2.1:
          *   Pseudo-header fields MUST NOT appear in trailers. Endpoints MUST
@@ -641,21 +652,23 @@ let process_data_frame t { Frame.frame_header; _ } bstr =
           report_stream_error t stream_id Error_code.FlowControlError)
         else (
           Scheduler.deduct_inflow stream payload_len32;
+          let end_stream = Flags.test_end_stream flags in
           match Message.body_length request.headers with
           | `Fixed len
-          (* Getting more than the client declared *)
-            when Int64.compare request_info.request_body_bytes len > 0 ->
+          (* Getting more or (at END_STREAM) less than the client declared *)
+            when Int64.compare request_info.request_body_bytes len > 0
+                 || (end_stream
+                    && Int64.compare request_info.request_body_bytes len < 0) ->
             (* Give back connection-level flow-controlled bytes (we use payload
              * length to include any padding bytes that the frame might have
              * included - which were ignored at parse time). *)
             send_window_update t t.streams payload_len32;
-            (* From RFC7540§8.1.2.6:
+            (* From RFC9113§8.1.1:
              *   A request or response is also malformed if the value of a
              *   content-length header field does not equal the sum of the
-             *   DATA frame payload lengths that form the body. *)
+             *   DATA frame payload lengths that form the content. *)
             set_error_and_handle t descriptor `Bad_request ProtocolError
           | _ ->
-            let end_stream = Flags.test_end_stream flags in
             if end_stream
             then
               (* From RFC7540§6.1:

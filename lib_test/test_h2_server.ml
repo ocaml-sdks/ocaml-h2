@@ -956,6 +956,13 @@ module Server_connection_tests = struct
     | Error msg -> Alcotest.fail msg
 
   let test_nonzero_content_length_no_data_frames () =
+    let error_called = ref false in
+    let error_handler ?request:_ error start_response =
+      error_called := true;
+      Alcotest.(check bool) "bad request" true (error = `Bad_request);
+      let body = start_response Headers.empty in
+      Body.Writer.close body
+    in
     let request =
       Request.create
         ~headers:(Headers.of_list [ "content-length", "1234" ])
@@ -963,10 +970,26 @@ module Server_connection_tests = struct
         `GET
         "/"
     in
-    let t = create_and_handle_preface ~error_handler default_request_handler in
+    let t =
+      create_and_handle_preface ~error_handler (fun _ ->
+        Alcotest.fail "should reject request")
+    in
     read_request t request;
-    write_response t ?body:None (Response.create `OK);
-    writer_yields t
+    Alcotest.(check bool) "error handler called" true !error_called;
+    match next_write_operation t with
+    | `Write iovecs ->
+      let frames = parse_frames (Write_operation.iovecs_to_string iovecs) in
+      Alcotest.(check (list int))
+        "400 response and RST_STREAM sent"
+        Frame.FrameType.
+          [ serialize Headers; serialize Data; serialize RSTStream ]
+        (List.map
+           (fun Frame.{ frame_header = { frame_type; _ }; _ } ->
+              Frame.FrameType.serialize frame_type)
+           frames);
+      report_write_result t (`Ok (IOVec.lengthv iovecs));
+      writer_yields t
+    | _ -> Alcotest.fail "Expected error response write"
 
   let test_unexpected_eof () =
     let t = create_and_handle_preface ~error_handler default_request_handler in
@@ -1345,6 +1368,55 @@ module Server_connection_tests = struct
 
   (* TODO: test graceful shutdown, allowing lower numbered streams to
      complete. *)
+  let test_short_request_body_at_end_stream () =
+    let error_called = ref false in
+    let error_handler ?request:_ error start_response =
+      error_called := true;
+      Alcotest.(check bool) "bad request" true (error = `Bad_request);
+      let body = start_response Headers.empty in
+      Body.Writer.close body
+    in
+    let t = create_and_handle_preface ~error_handler (fun _ -> ()) in
+    let request =
+      Request.create
+        ~headers:(Headers.of_list [ "content-length", "10" ])
+        ~scheme:"http"
+        `POST
+        "/"
+    in
+    read_request ~body:"" t request;
+    let payload = bs_of_string "hi" in
+    let data =
+      { Frame.frame_header =
+          { payload_length = 2
+          ; stream_id = 1l
+          ; flags = Flags.(default_flags |> set_end_stream)
+          ; frame_type = Data
+          }
+      ; frame_payload = Frame.Data payload
+      }
+    in
+    read_frames t [ data ];
+    Alcotest.(check bool)
+      "error handler called on short DATA"
+      true
+      !error_called;
+    match next_write_operation t with
+    | `Write iovecs ->
+      let frames = parse_frames (Write_operation.iovecs_to_string iovecs) in
+      Alcotest.(check bool)
+        "RST_STREAM(PROTOCOL_ERROR) emitted"
+        true
+        (List.exists
+           (function
+             | { Frame.frame_payload = Frame.RSTStream ProtocolError; _ } ->
+               true
+             | _ -> false)
+           frames);
+      report_write_result t (`Ok (IOVec.lengthv iovecs));
+      writer_yields t
+    | _ -> Alcotest.fail "Expected error response write"
+
   let suite =
     [ "initial reader state", `Quick, test_initial_reader_state
     ; "shutdown reader closed", `Quick, test_reader_is_closed_after_eof
@@ -1406,6 +1478,9 @@ module Server_connection_tests = struct
     ; ( "reset stream before all DATA frames were sent (streaming response)"
       , `Quick
       , test_reset_stream_streaming_response )
+    ; ( "request body shorter than content-length at END_STREAM"
+      , `Quick
+      , test_short_request_body_at_end_stream )
     ]
 end
 
