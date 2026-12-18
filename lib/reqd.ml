@@ -574,6 +574,24 @@ let flush_response_body (t : t) ~max_bytes =
     | Fixed _ | Waiting | Complete _ -> 0)
   | _ -> 0
 
+let pending_request_body_bytes (t : t) =
+  match t.state with
+  | Active
+      ( ( Open (ActiveMessage { request_body; _ })
+        | HalfClosed { request_body; _ } )
+      , _ ) ->
+    Body.Reader.pending_bytes request_body
+  | _ -> 0
+
+let close_and_drain_request_body (t : t) =
+  match t.state with
+  | Active
+      ( ( Open (ActiveMessage { request_body; _ })
+        | HalfClosed { request_body; _ } )
+      , _ ) ->
+    Body.Reader.close_and_drain request_body
+  | _ -> 0
+
 let deliver_trailer_headers (t : t) headers =
   match t.state with
   | Active (Open (PartialHeaders _ | FullHeaders), _) -> assert false

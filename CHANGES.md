@@ -1,6 +1,10 @@
 Unreleased
 --------------
 
+- h2: refund queued unread request-body bytes to the server's connection
+  flow-control window when a stream closes (draining and closing the reader
+  on reset, and keeping the bytes readable on normal finish without
+  double-crediting)
 - h2: a stream error for a closed stream that the client still tracks no
   longer calls the request's error handler, as for one it no longer tracks.
   A request that ended, for example with the server's RST_STREAM with
@@ -265,6 +269,7 @@ Unreleased
   when the client fails them all at an unexpected end of the input, or when
   a SETTINGS frame changes their windows, rather than in the order of a
   randomized table, which changed from one run to the next
+
 
 0.13.0 2024-09-04
 --------------

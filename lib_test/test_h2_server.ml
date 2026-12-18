@@ -1500,6 +1500,18 @@ module Server_connection_tests = struct
                 Frame.FrameType.serialize frame_type)
              frames);
         report_write_result t (`Ok (IOVec.lengthv iovecs));
+        (match next_write_operation t with
+        | `Write iovecs ->
+          let frames = parse_frames (Write_operation.iovecs_to_string iovecs) in
+          Alcotest.(check (list int))
+            "Unread 3-byte request body refunded on stream close"
+            [ Frame.FrameType.serialize WindowUpdate ]
+            (List.map
+               (fun Frame.{ frame_header = { frame_type; _ }; _ } ->
+                  Frame.FrameType.serialize frame_type)
+               frames);
+          report_write_result t (`Ok (IOVec.lengthv iovecs))
+        | _ -> assert false);
         writer_yields t
       | _ -> assert false)
     | _ -> assert false
@@ -1908,7 +1920,7 @@ module Server_connection_tests = struct
     read_frames t [ data_frame 1l 1 ];
     Alcotest.(check (list string))
       "One byte over stream 1's window"
-      [ "WINDOW_UPDATE 0 1"; "RST_STREAM 1 3" ]
+      [ "WINDOW_UPDATE 0 1"; "RST_STREAM 1 3"; "WINDOW_UPDATE 0 65535" ]
       (written_frames t);
     (* Reading stream 3's body credits its window, once half of it is read.
      * The connection's credit is held back until it reaches half the
@@ -1946,7 +1958,7 @@ module Server_connection_tests = struct
     read_frames t [ data_frame 3l 1 ];
     Alcotest.(check (list string))
       "One byte over the connection window"
-      [ "WINDOW_UPDATE 0 1"; "RST_STREAM 3 3" ]
+      [ "WINDOW_UPDATE 0 1"; "RST_STREAM 3 3"; "WINDOW_UPDATE 0 32767" ]
       (written_frames t);
     (* Stream 1 is unaffected. *)
     read_frames t [ data_frame ~end_stream:true 1l 0 ];
@@ -1975,7 +1987,7 @@ module Server_connection_tests = struct
     read_frames t [ data_frame 1l 1 ];
     Alcotest.(check (list string))
       "One byte over the stream window"
-      [ "WINDOW_UPDATE 0 1"; "RST_STREAM 1 3" ]
+      [ "WINDOW_UPDATE 0 1"; "RST_STREAM 1 3"; "WINDOW_UPDATE 0 16384" ]
       (written_frames t)
 
   let stream_is_closed (reqd : Reqd.t) =
@@ -2060,6 +2072,150 @@ module Server_connection_tests = struct
       [ true; true ]
       (List.map stream_is_closed !reqds);
     writer_yields t
+
+  let collect_window_updates t =
+    let rec loop acc =
+      match next_write_operation t with
+      | `Write iovecs ->
+        let frames = parse_frames (Write_operation.iovecs_to_string iovecs) in
+        report_write_result t (`Ok (IOVec.lengthv iovecs));
+        let updates =
+          List.filter_map
+            (fun Frame.{ frame_header = { stream_id; _ }; frame_payload } ->
+               match frame_payload with
+               | Frame.WindowUpdate n -> Some (stream_id, n)
+               | _ -> None)
+            frames
+        in
+        loop (List.rev_append updates acc)
+      | `Yield | `Close _ -> List.rev acc
+    in
+    loop []
+
+  let test_close_stream_refunds_window_rst () =
+    let body_ref = ref None in
+    let request_handler reqd = body_ref := Some (Reqd.request_body reqd) in
+    let t = create_and_handle_preface ~error_handler request_handler in
+    let request = Request.create ~scheme:"http" `POST "/" in
+    read_request ~body:"yes" t request;
+    let payload = Bigstringaf.of_string ~off:0 ~len:100 (String.make 100 'a') in
+    let data =
+      { Frame.frame_header =
+          { payload_length = 0
+          ; stream_id = 1l
+          ; flags = Flags.default_flags
+          ; frame_type = Data
+          }
+      ; frame_payload = Frame.Data { buffer = payload; off = 0; len = 100 }
+      }
+    in
+    let rst =
+      { Frame.frame_header =
+          { payload_length = 0
+          ; stream_id = 1l
+          ; flags = Flags.default_flags
+          ; frame_type = RSTStream
+          }
+      ; frame_payload = Frame.RSTStream Error_code.Cancel
+      }
+    in
+    read_frames t [ data ];
+    let eof = ref false in
+    Body.Reader.schedule_read
+      (Option.get !body_ref)
+      ~on_eof:(fun () -> eof := true)
+      ~on_read:(fun _ ~off:_ ~len:_ -> ());
+    (* Re-queue a fresh unread 50-byte frame, then reset. *)
+    ignore (collect_window_updates t);
+    eof := false;
+    let payload2 = Bigstringaf.of_string ~off:0 ~len:50 (String.make 50 'b') in
+    let data2 =
+      { data with
+        frame_payload = Frame.Data { buffer = payload2; off = 0; len = 50 }
+      }
+    in
+    read_frames t [ data2; rst ];
+    Alcotest.(check (list (pair int32 int32)))
+      "Connection WINDOW_UPDATE refunds unread 50 bytes on RST_STREAM"
+      [ 0l, 50l ]
+      (collect_window_updates t);
+    Alcotest.(check bool)
+      "Request body closed on RST_STREAM"
+      true
+      (Body.Reader.is_closed (Option.get !body_ref));
+    writer_yields t
+
+  let test_close_stream_refunds_window_finished () =
+    let reqd_ref = ref None in
+    let request_handler reqd = reqd_ref := Some reqd in
+    let t = create_and_handle_preface ~error_handler request_handler in
+    let request = Request.create ~scheme:"http" `POST "/" in
+    read_request ~body:"yes" t request;
+    let payload = Bigstringaf.of_string ~off:0 ~len:80 (String.make 80 'x') in
+    let data =
+      { Frame.frame_header =
+          { payload_length = 0
+          ; stream_id = 1l
+          ; flags = Flags.(default_flags |> set_end_stream)
+          ; frame_type = Data
+          }
+      ; frame_payload = Frame.Data { buffer = payload; off = 0; len = 80 }
+      }
+    in
+    read_frames t [ data ];
+    let reqd = Option.get !reqd_ref in
+    let body = Reqd.request_body reqd in
+    Reqd.respond_with_string reqd (Response.create `OK) "ok";
+    Alcotest.(check (list (pair int32 int32)))
+      "Connection WINDOW_UPDATE refunds unread 80 bytes on Finished"
+      [ 0l, 80l ]
+      (collect_window_updates t);
+    (* Reading the body afterwards still succeeds and does not double-credit. *)
+    let read_len = ref 0 in
+    Body.Reader.schedule_read body ~on_eof:ignore ~on_read:(fun _ ~off:_ ~len ->
+      read_len := len);
+    Alcotest.(check int) "Handler still reads queued bytes" 80 !read_len;
+    Alcotest.(check (list (pair int32 int32)))
+      "No duplicate WINDOW_UPDATE after reading finished body"
+      []
+      (collect_window_updates t)
+
+  let test_close_stream_refunds_window_early_response () =
+    let body_ref = ref None in
+    let request_handler reqd =
+      body_ref := Some (Reqd.request_body reqd);
+      Reqd.respond_with_string reqd (Response.create `OK) ""
+    in
+    let t = create_and_handle_preface ~error_handler request_handler in
+    let request = Request.create ~scheme:"http" `POST "/" in
+    read_request ~body:"yes" t request;
+    ignore (collect_window_updates t);
+    let payload = Bigstringaf.of_string ~off:0 ~len:40 (String.make 40 'z') in
+    let data =
+      { Frame.frame_header =
+          { payload_length = 0
+          ; stream_id = 1l
+          ; flags = Flags.(default_flags |> set_end_stream)
+          ; frame_type = Data
+          }
+      ; frame_payload = Frame.Data { buffer = payload; off = 0; len = 40 }
+      }
+    in
+    read_frames t [ data ];
+    Alcotest.(check (list (pair int32 int32)))
+      "Connection WINDOW_UPDATE refunds trailing 40 bytes after early response"
+      [ 0l, 40l ]
+      (collect_window_updates t);
+    let read_len = ref 0 in
+    Body.Reader.schedule_read
+      (Option.get !body_ref)
+      ~on_eof:ignore
+      ~on_read:(fun _ ~off:_ ~len -> read_len := len);
+    Alcotest.(check int) "Handler still reads trailing bytes" 40 !read_len;
+    Alcotest.(check (list (pair int32 int32)))
+      "No duplicate WINDOW_UPDATE"
+      []
+      (collect_window_updates t)
 
   (* TODO: test graceful shutdown, allowing lower numbered streams to
      complete. *)
@@ -2366,6 +2522,15 @@ module Server_connection_tests = struct
       , test_empty_response_request_body_pending )
     ; "pushed response without a body", `Quick, test_empty_pushed_response
     ; "response long after the request", `Quick, test_late_response
+    ; ( "close stream refunds connection window on RST_STREAM"
+      , `Quick
+      , test_close_stream_refunds_window_rst )
+    ; ( "close stream refunds connection window on Finished"
+      , `Quick
+      , test_close_stream_refunds_window_finished )
+    ; ( "close stream refunds connection window after early response"
+      , `Quick
+      , test_close_stream_refunds_window_early_response )
     ]
 end
 

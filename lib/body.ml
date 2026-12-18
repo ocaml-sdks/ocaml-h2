@@ -155,6 +155,9 @@ module Reader = struct
     execute_read t;
     dropped
 
+  let pending_bytes t =
+    Queue.fold (fun n { Httpun_types.IOVec.len; _ } -> n + len) 0 t.chunks
+
   let has_pending_output t = not (Queue.is_empty t.chunks)
 end
 

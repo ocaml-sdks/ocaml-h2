@@ -196,16 +196,6 @@ let report_exn t exn =
     let reason = Printexc.to_string exn in
     report_connection_error t ~reason Error_code.InternalError
 
-let on_close_stream t id ~active closed =
-  if active
-  then
-    (* From RFC7540§5.1.2:
-     *   Streams that are in the "open" state or in either of the "half-closed"
-     *   states count toward the maximum number of streams that an endpoint is
-     *   permitted to open. *)
-    t.current_client_streams <- t.current_client_streams - 1;
-  Scheduler.mark_for_removal t.streams id closed
-
 let send_window_update : type a.
   t -> a Scheduler.PriorityTreeNode.node -> int32 -> unit
   =
@@ -250,6 +240,30 @@ let give_back t pending node ~window len =
     send_window_update t node pending;
     0l)
   else pending
+
+let on_close_stream t id ~active (closed : Stream.closed) =
+  (match Scheduler.find t.streams id with
+  | Some reqd ->
+    (* Give unread queued request-body bytes back to the connection flow-control
+     * window: once the stream is closed, [done_reading] no longer credits it.
+     * On [Finished], keep the bytes readable in case the handler reads after
+     * completing its response; on reset, close and drain the reader too. *)
+    let dropped =
+      match closed.reason with
+      | Finished -> Reqd.pending_request_body_bytes reqd
+      | ResetByUs _ | ResetByThem _ -> Reqd.close_and_drain_request_body reqd
+    in
+    if dropped > 0 && not (Writer.is_closed t.writer)
+    then send_window_update t t.streams (Int32.of_int dropped)
+  | None -> ());
+  if active
+  then
+    (* From RFC7540§5.1.2:
+     *   Streams that are in the "open" state or in either of the "half-closed"
+     *   states count toward the maximum number of streams that an endpoint is
+     *   permitted to open. *)
+    t.current_client_streams <- t.current_client_streams - 1;
+  Scheduler.mark_for_removal t.streams id closed
 
 let create_push_stream t parent_stream_id =
   let candidate_push_stream_id = Int32.add t.max_pushed_stream_id 2l in
@@ -764,7 +778,10 @@ let process_data_frame
                  * handler completes the response right after. *)
                 descriptor.state <-
                   Active (HalfClosed request_info, active_stream)
-              else Stream.finish_stream descriptor Finished;
+              else (
+                Stream.finish_stream descriptor Finished;
+                if len > 0 && not (Writer.is_closed t.writer)
+                then send_window_update t t.streams (Int32.of_int len));
             (* From RFC7540§6.9.1:
              *   The receiver of a frame sends a WINDOW_UPDATE frame as it
              *   consumes data and frees up space in flow-control windows.
