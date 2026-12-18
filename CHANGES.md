@@ -1,3 +1,10 @@
+Unreleased
+--------------
+
+- h2 (server): immediately credit back flow-control window for padding bytes
+  (and the Pad Length field) in padded `DATA` frames, which are stripped during
+  frame parsing and never passed to `done_reading`
+
 0.13.0 2024-09-04
 --------------
 

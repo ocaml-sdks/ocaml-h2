@@ -1345,6 +1345,74 @@ module Server_connection_tests = struct
 
   (* TODO: test graceful shutdown, allowing lower numbered streams to
      complete. *)
+  let test_padded_data_frame_window_update () =
+    let reqd_ref = ref None in
+    let request_handler reqd = reqd_ref := Some reqd in
+    let t = create_and_handle_preface ~error_handler request_handler in
+    let request = Request.create ~scheme:"http" `POST "/" in
+    read_request ~body:"" t request;
+    let payload = "hello" in
+    let pad_len = 10 in
+    let frame_payload_len = 1 + String.length payload + pad_len in
+    let buf = Bytes.create (9 + frame_payload_len) in
+    Bytes.set buf 0 (Char.chr ((frame_payload_len lsr 16) land 0xff));
+    Bytes.set buf 1 (Char.chr ((frame_payload_len lsr 8) land 0xff));
+    Bytes.set buf 2 (Char.chr (frame_payload_len land 0xff));
+    Bytes.set buf 3 '\x00';
+    (* DATA *)
+    Bytes.set buf 4 '\x08';
+    (* PADDED *)
+    Bytes.set buf 5 '\x00';
+    Bytes.set buf 6 '\x00';
+    Bytes.set buf 7 '\x00';
+    Bytes.set buf 8 '\x01';
+    (* stream 1 *)
+    Bytes.set buf 9 (Char.chr pad_len);
+    Bytes.blit_string payload 0 buf 10 (String.length payload);
+    Bytes.fill buf (10 + String.length payload) pad_len '\x00';
+    let raw = Bytes.unsafe_to_string buf in
+    let n = read t (bs_of_string raw) ~off:0 ~len:(String.length raw) in
+    Alcotest.(check int) "read padded DATA frame" (String.length raw) n;
+    (match next_write_operation t with
+    | `Write iovecs ->
+      let frames = parse_frames (Write_operation.iovecs_to_string iovecs) in
+      let expected_pad = Int32.of_int (1 + pad_len) in
+      Alcotest.(check (list (pair int32 int32)))
+        "WINDOW_UPDATE emitted for padding on connection and stream"
+        [ 0l, expected_pad; 1l, expected_pad ]
+        (List.filter_map
+           (fun Frame.{ frame_header = { stream_id; _ }; frame_payload } ->
+              match frame_payload with
+              | Frame.WindowUpdate inc -> Some (stream_id, inc)
+              | _ -> None)
+           frames);
+      report_write_result t (`Ok (IOVec.lengthv iovecs))
+    | _ -> Alcotest.fail "Expected WINDOW_UPDATE frames for padding");
+    let reqd = Option.get !reqd_ref in
+    let read_body = ref "" in
+    Body.Reader.schedule_read
+      (Reqd.request_body reqd)
+      ~on_eof:(fun () -> ())
+      ~on_read:(fun bs ~off ~len ->
+        read_body := Bigstringaf.substring bs ~off ~len);
+    Alcotest.(check string) "received unpadded payload" payload !read_body;
+    match next_write_operation t with
+    | `Write iovecs ->
+      let frames = parse_frames (Write_operation.iovecs_to_string iovecs) in
+      let expected_data = Int32.of_int (String.length payload) in
+      Alcotest.(check (list (pair int32 int32)))
+        "WINDOW_UPDATE emitted for payload on connection and stream"
+        [ 0l, expected_data; 1l, expected_data ]
+        (List.filter_map
+           (fun Frame.{ frame_header = { stream_id; _ }; frame_payload } ->
+              match frame_payload with
+              | Frame.WindowUpdate inc -> Some (stream_id, inc)
+              | _ -> None)
+           frames);
+      report_write_result t (`Ok (IOVec.lengthv iovecs));
+      writer_yields t
+    | _ -> Alcotest.fail "Expected WINDOW_UPDATE frames for payload"
+
   let suite =
     [ "initial reader state", `Quick, test_initial_reader_state
     ; "shutdown reader closed", `Quick, test_reader_is_closed_after_eof
@@ -1406,6 +1474,9 @@ module Server_connection_tests = struct
     ; ( "reset stream before all DATA frames were sent (streaming response)"
       , `Quick
       , test_reset_stream_streaming_response )
+    ; ( "padded DATA frame credits padding back to flow-control windows"
+      , `Quick
+      , test_padded_data_frame_window_update )
     ]
 end
 
