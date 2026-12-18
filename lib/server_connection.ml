@@ -386,10 +386,13 @@ let handle_headers_block
           active_stream
           headers)
       else if Headers.trailers_valid headers
-      then (
-        Reqd.deliver_trailer_headers reqd headers;
-        let request_body = Reqd.request_body reqd in
-        Body.Reader.close request_body)
+      then
+        match reqd.state with
+        | Active (Open (ActiveMessage _), _) ->
+          Reqd.deliver_trailer_headers reqd headers;
+          let request_body = Reqd.request_body reqd in
+          Body.Reader.close request_body
+        | _ -> ()
       else
         (* From RFC7540§8.1.2.1:
          *   Pseudo-header fields MUST NOT appear in trailers. Endpoints MUST
@@ -569,7 +572,7 @@ let process_headers_frame t { Frame.frame_header; _ } ~priority headers_block =
         assert false
       (* if we're getting a HEADERS frame at this point, they must be
        * trailers, and the END_STREAM flag needs to be set. *)
-      | Active (Open (FullHeaders | ActiveMessage _), active_stream) ->
+      | Active (Open (ActiveMessage _), active_stream) ->
         process_trailer_headers
           t
           stream
@@ -594,7 +597,7 @@ let process_headers_frame t { Frame.frame_header; _ } ~priority headers_block =
        *   RST_STREAM, PRIORITY, or WINDOW_UPDATE on a stream in this state
        *   MUST be treated as a connection error (Section 5.4.1) of type
        *   PROTOCOL_ERROR. *)
-      | Reserved _ | Closed _ ->
+      | Active (Open FullHeaders, _) | Reserved _ | Closed _ ->
         (* From RFC7540§5.1:
          *   Similarly, an endpoint that receives any frames after receiving
          *   a frame with the END_STREAM flag set MUST treat that as a

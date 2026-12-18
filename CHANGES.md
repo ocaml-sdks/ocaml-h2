@@ -1,3 +1,10 @@
+Unreleased
+----------
+
+- h2 (server): do not treat a second `HEADERS` frame on a stream whose initial
+  `HEADERS` failed validation (`Open FullHeaders`) as trailers, avoiding an
+  `Assert_failure` in `Reqd.deliver_trailer_headers`
+
 0.13.0 2024-09-04
 --------------
 

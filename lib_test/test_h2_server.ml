@@ -1343,6 +1343,49 @@ module Server_connection_tests = struct
       report_write_result t (`Ok (IOVec.lengthv iovecs))
     | _ -> assert false
 
+  let test_headers_after_malformed_headers () =
+    let error_calls = ref 0 in
+    let error_handler ?request:_ _error handle =
+      incr error_calls;
+      let body = handle Headers.empty in
+      Body.Writer.close body
+    in
+    let t = create_and_handle_preface ~error_handler default_request_handler in
+    (* Stream 1: malformed initial HEADERS (missing :method, END_STREAM | END_HEADERS)
+     * followed immediately in the same read by a second HEADERS frame on stream 1. *)
+    let frame_wire ~flags payload =
+      let len = String.length payload in
+      let b = Bytes.create (9 + len) in
+      Bytes.set_uint8 b 0 ((len lsr 16) land 0xff);
+      Bytes.set_uint16_be b 1 (len land 0xffff);
+      Bytes.set_uint8 b 3 1;
+      Bytes.set_uint8 b 4 flags;
+      Bytes.set_int32_be b 5 1l;
+      Bytes.blit_string payload 0 b 9 len;
+      Bytes.unsafe_to_string b
+    in
+    let bad_hdrs = frame_wire ~flags:0x05 "\x81\x84\x86" in
+    let second_hdrs = frame_wire ~flags:0x05 "" in
+    read_string t (bad_hdrs ^ second_hdrs);
+    Alcotest.(check int) "error_handler called once" 1 !error_calls;
+    (match next_write_operation t with
+    | `Write iovecs ->
+      let frames = parse_frames (Write_operation.iovecs_to_string iovecs) in
+      let has_goaway =
+        List.exists
+          (fun Frame.{ frame_header = { frame_type; _ }; _ } ->
+             frame_type = Frame.FrameType.GoAway)
+          frames
+      in
+      Alcotest.(check bool) "GOAWAY sent for STREAM_CLOSED" true has_goaway;
+      report_write_result t (`Ok (IOVec.lengthv iovecs))
+    | _ -> Alcotest.fail "Expected GOAWAY write");
+    Alcotest.check
+      read_operation
+      "Reader closed after connection error"
+      `Close
+      (next_read_operation t)
+
   (* TODO: test graceful shutdown, allowing lower numbered streams to
      complete. *)
   let suite =
@@ -1406,6 +1449,9 @@ module Server_connection_tests = struct
     ; ( "reset stream before all DATA frames were sent (streaming response)"
       , `Quick
       , test_reset_stream_streaming_response )
+    ; ( "second HEADERS after malformed initial HEADERS"
+      , `Quick
+      , test_headers_after_malformed_headers )
     ]
 end
 
