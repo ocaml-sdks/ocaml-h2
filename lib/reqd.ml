@@ -165,12 +165,13 @@ let send_fixed_response (t : t) s response data =
         in
         iovec, len
     in
-    let should_send_data = length <> 0 in
+    let is_informational = Status.is_informational response.Response.status in
+    let should_send_data = (not is_informational) && length <> 0 in
     let frame_info =
       Writer.make_frame_info
         ~max_frame_size:t.max_frame_size
         ~flags:
-          (if should_send_data
+          (if is_informational || should_send_data
            then Flags.default_flags
            else Flags.(set_end_stream default_flags))
         t.id
@@ -179,8 +180,12 @@ let send_fixed_response (t : t) s response data =
     (* From RFC7540§8.1:
      *   An HTTP request/response exchange fully consumes a single stream.
      *   [...] A response starts with a HEADERS frame and ends with a frame
-     *   bearing END_STREAM, which places the stream in the "closed" state. *)
-    if should_send_data
+     *   bearing END_STREAM, which places the stream in the "closed" state.
+     *   Informational (1xx) responses are HEADERS frames without END_STREAM
+     *   and do not complete the response. *)
+    if is_informational
+    then ()
+    else if should_send_data
     then s.response_state <- Fixed { response; iovec }
     else s.response_state <- Complete response;
     Stream.on_ready t;

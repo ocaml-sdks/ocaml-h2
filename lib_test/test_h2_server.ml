@@ -2240,6 +2240,102 @@ module Server_connection_tests = struct
       []
       (collect_window_updates t)
 
+  let test_server_100_continue () =
+    let reqd_ref = ref None in
+    let t =
+      create_and_handle_preface ~error_handler (fun reqd ->
+        reqd_ref := Some reqd)
+    in
+    let request =
+      Request.create
+        ~scheme:"http"
+        ~headers:
+          (Headers.of_list [ "expect", "100-continue"; "content-length", "5" ])
+        `POST
+        "/"
+    in
+    let headers_wire =
+      let writer = Serialize.Writer.create 0x400 in
+      let hpack_encoder = Hpack.Encoder.create 4096 in
+      let frame_info = Writer.make_frame_info ~flags:Flags.default_flags 1l in
+      Serialize.Writer.write_request_headers
+        writer
+        hpack_encoder
+        ~priority:Priority.default_priority
+        frame_info
+        request;
+      Faraday.serialize_to_string (Serialize.Writer.faraday writer)
+    in
+    read_string t headers_wire;
+    let reqd = Option.get !reqd_ref in
+    let expected_encoder = Hpack.Encoder.create 4096 in
+    Reqd.respond_with_string reqd (Response.create `Continue) "";
+    let continue_wire =
+      let writer = Serialize.Writer.create 0x400 in
+      let frame_info = Writer.make_frame_info ~flags:Flags.default_flags 1l in
+      Serialize.Writer.write_response_headers
+        writer
+        expected_encoder
+        frame_info
+        (Response.create `Continue);
+      Faraday.serialize_to_string (Serialize.Writer.faraday writer)
+    in
+    write_string t ~msg:"100 Continue HEADERS without END_STREAM" continue_wire;
+    writer_yields t;
+    let body_buf = Buffer.create 5 in
+    let request_body = Reqd.request_body reqd in
+    let rec read_loop () =
+      Body.Reader.schedule_read
+        request_body
+        ~on_eof:(fun () ->
+          Reqd.respond_with_string
+            reqd
+            (Response.create
+               ~headers:(Headers.of_list [ "content-length", "5" ])
+               `OK)
+            (Buffer.contents body_buf))
+        ~on_read:(fun bs ~off ~len ->
+          Buffer.add_string body_buf (Bigstringaf.substring bs ~off ~len);
+          read_loop ())
+    in
+    read_loop ();
+    let data_frame =
+      { Frame.frame_header =
+          { payload_length = 0
+          ; stream_id = 1l
+          ; flags = Flags.(default_flags |> set_end_stream)
+          ; frame_type = Data
+          }
+      ; frame_payload =
+          Frame.Data
+            { buffer = Bigstringaf.of_string ~off:0 ~len:5 "hello"
+            ; off = 0
+            ; len = 5
+            }
+      }
+    in
+    read_frames t [ data_frame ];
+    (match next_write_operation t with
+    | `Write iovecs ->
+      let frames = parse_frames (Write_operation.iovecs_to_string iovecs) in
+      let stream_frames =
+        List.filter
+          (fun Frame.{ frame_header = { frame_type; _ }; _ } ->
+             frame_type = Frame.FrameType.Headers
+             || frame_type = Frame.FrameType.Data)
+          frames
+      in
+      Alcotest.(check (list int))
+        "Final 200 OK response sends HEADERS and DATA frames"
+        (List.map Frame.FrameType.serialize Frame.FrameType.[ Headers; Data ])
+        (List.map
+           (fun Frame.{ frame_header = { frame_type; _ }; _ } ->
+              Frame.FrameType.serialize frame_type)
+           stream_frames);
+      report_write_result t (`Ok (IOVec.lengthv iovecs))
+    | _ -> Alcotest.fail "Expected `Write for final 200 OK response");
+    writer_yields t
+
   (* TODO: test graceful shutdown, allowing lower numbered streams to
      complete. *)
   (* Frame type, stream and END_STREAM flag of each frame. *)
@@ -2763,6 +2859,9 @@ module Server_connection_tests = struct
     ; ( "request body shorter than content-length at END_STREAM"
       , `Quick
       , test_short_request_body_at_end_stream )
+    ; ( "100 Continue followed by final response"
+      , `Quick
+      , test_server_100_continue )
     ]
 end
 

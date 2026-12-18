@@ -1,6 +1,8 @@
 Unreleased
 --------------
 
+- h2 (server): support sending 1xx informational responses (e.g.
+  `100 Continue`) before the final response
 - h2 (server): reject requests whose total `DATA` payload length is shorter
   than the declared `Content-Length` when `END_STREAM` arrives (on initial
   `HEADERS`, on `DATA`, or on trailing `HEADERS`), per RFC 9113 §8.1.1
