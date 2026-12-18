@@ -500,18 +500,16 @@ let process_first_headers_block t frame_header stream headers_block =
     headers_block
 
 let process_trailer_headers t stream active_stream frame_header headers_block =
-  let (Scheduler.Stream { descriptor = reqd; _ }) = stream in
   let { Frame.stream_id; flags; _ } = frame_header in
   let end_stream = Flags.test_end_stream flags in
   if not end_stream
   then
-    (* From RFC7540§8.1:
+    (* From RFC9113§8.1 & §4.3:
      *   A HEADERS frame (and associated CONTINUATION frames) can only appear
-     *   at the start or end of a stream. An endpoint that receives a HEADERS
-     *   frame without the END_STREAM flag set after receiving a final
-     *   (non-informational) status code MUST treat the corresponding request
-     *   or response as malformed (Section 8.1.2.6). *)
-    set_error_and_handle t reqd `Bad_request ProtocolError
+     *   at the start or end of a stream. Because we do not decompress the
+     *   header block here, treat it as a connection error of type
+     *   PROTOCOL_ERROR so the HPACK decoder state cannot desynchronize. *)
+    report_connection_error t Error_code.ProtocolError
   else
     let partial_headers =
       { Stream.parse_state =
