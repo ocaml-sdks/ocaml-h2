@@ -1,3 +1,8 @@
+Unreleased
+----------
+
+- h2 (server): expose received request trailers via `Reqd.request_trailers`
+
 0.13.0 2024-09-04
 --------------
 

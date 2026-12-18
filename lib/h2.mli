@@ -485,6 +485,12 @@ module Reqd : sig
 
   val request : t -> Request.t
   val request_body : t -> Body.Reader.t
+
+  val request_trailers : t -> Headers.t option
+  (** [request_trailers reqd] returns the request's trailing headers once they
+      have been received, or [None] if none were received (or before they
+      arrive). *)
+
   val response : t -> Response.t option
   val response_exn : t -> Response.t
 
