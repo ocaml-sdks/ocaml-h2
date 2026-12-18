@@ -1,6 +1,9 @@
 Unreleased
 --------------
 
+- h2 (server): reject requests whose total `DATA` payload length is shorter
+  than the declared `Content-Length` when `END_STREAM` arrives (on initial
+  `HEADERS`, on `DATA`, or on trailing `HEADERS`), per RFC 9113 §8.1.1
 - h2 (server): immediately credit back flow-control window for padding bytes
   (and the Pad Length field) in padded `DATA` frames, which are stripped during
   frame parsing and never passed to `done_reading`
