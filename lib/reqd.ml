@@ -122,6 +122,11 @@ let request_body (t : t) =
       "h2.Reqd.request_body: Promised requests must not include a request body"
   | Closed _ -> failwith "h2.Reqd.request_body: Stream already closed"
 
+let request_trailers (t : t) =
+  match t.state with
+  | Active (_, { trailers; _ }) | Reserved (_, { trailers; _ }) -> trailers
+  | Idle | Closed _ -> None
+
 let response (t : t) =
   match t.state with
   | Idle | Active (Open (WaitingForPeer | PartialHeaders _), _) -> None

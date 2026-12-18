@@ -2409,6 +2409,69 @@ module Server_connection_tests = struct
       `Close
       (next_read_operation t)
 
+  let test_request_trailers_accessor () =
+    let seen_before = ref None in
+    let seen_at_eof = ref None in
+    let request_handler reqd =
+      seen_before := Some (Reqd.request_trailers reqd);
+      let body = Reqd.request_body reqd in
+      let rec loop () =
+        Body.Reader.schedule_read
+          body
+          ~on_eof:(fun () ->
+            seen_at_eof := Some (Reqd.request_trailers reqd);
+            Reqd.respond_with_string reqd (Response.create `OK) "")
+          ~on_read:(fun _ ~off:_ ~len:_ -> loop ())
+      in
+      loop ()
+    in
+    let t = create_and_handle_preface ~error_handler request_handler in
+    let request = Request.create ~scheme:"http" `POST "/" in
+    let hpack_encoder = Hpack.Encoder.create 4096 in
+    let headers_wire =
+      let writer = Serialize.Writer.create 0x400 in
+      let frame_info = Writer.make_frame_info ~flags:Flags.default_flags 1l in
+      Serialize.Writer.write_request_headers
+        writer
+        hpack_encoder
+        ~priority:Priority.default_priority
+        frame_info
+        request;
+      Faraday.serialize_to_string (Serialize.Writer.faraday writer)
+    in
+    read_string t headers_wire;
+    let trailers_block =
+      let f = Faraday.create 64 in
+      Hpack.Encoder.encode_header
+        hpack_encoder
+        f
+        { Hpack.name = "x-checksum"; value = "abc"; sensitive = false };
+      let s = Faraday.serialize_to_string f in
+      Bigstringaf.of_string ~off:0 ~len:(String.length s) s
+    in
+    let trailers_frame =
+      { Frame.frame_header =
+          { payload_length = Bigstringaf.length trailers_block
+          ; stream_id = 1l
+          ; flags = Flags.(default_flags |> set_end_stream |> set_end_header)
+          ; frame_type = Headers
+          }
+      ; frame_payload = Frame.Headers (Priority.default_priority, trailers_block)
+      }
+    in
+    read_frames t [ trailers_frame ];
+    Alcotest.(check bool)
+      "No trailers before trailer HEADERS"
+      true
+      (!seen_before = Some None);
+    let trailers =
+      match !seen_at_eof with Some (Some hs) -> Headers.to_list hs | _ -> []
+    in
+    Alcotest.(check (list (pair string string)))
+      "Trailers exposed at EOF"
+      [ "x-checksum", "abc" ]
+      trailers
+
   (* TODO: test graceful shutdown, allowing lower numbered streams to
      complete. *)
   (* Frame type, stream and END_STREAM flag of each frame. *)
@@ -2941,6 +3004,9 @@ module Server_connection_tests = struct
     ; ( "second HEADERS on half-closed stream is connection error"
       , `Quick
       , test_headers_on_half_closed_stream )
+    ; ( "Reqd.request_trailers exposes received request trailers"
+      , `Quick
+      , test_request_trailers_accessor )
     ]
 end
 
