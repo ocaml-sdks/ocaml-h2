@@ -1,3 +1,11 @@
+Unreleased
+--------------
+
+- h2: refund queued unread request-body bytes to the server's connection
+  flow-control window when a stream closes (draining and closing the reader
+  on reset, and keeping the bytes readable on normal finish without
+  double-crediting)
+
 0.13.0 2024-09-04
 --------------
 

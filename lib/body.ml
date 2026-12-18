@@ -100,6 +100,15 @@ module Reader = struct
     Faraday.close t.faraday;
     execute_read t
 
+  (* Closes the body, dropping the bytes not read yet; a scheduled read gets
+     [on_eof]. Returns the number of bytes dropped. *)
+  let close_and_drain t =
+    Faraday.close t.faraday;
+    let dropped = Faraday.drain t.faraday in
+    execute_read t;
+    dropped
+
+  let pending_bytes t = Faraday.pending_bytes t.faraday
   let has_pending_output t = Faraday.has_pending_output t.faraday
 end
 
