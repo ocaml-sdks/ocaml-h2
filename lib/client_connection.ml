@@ -704,38 +704,6 @@ let trailers_buffer_size flags headers_block =
   let len = Bigstringaf.length headers_block in
   max 2 (if Flags.test_end_header flags then len else 2 * len)
 
-let process_trailer_headers t stream active_response frame_header headers_block =
-  let (Scheduler.Stream { descriptor = respd; _ }) = stream in
-  let { Frame.stream_id; flags; _ } = frame_header in
-  let end_stream = Flags.test_end_stream flags in
-  if not end_stream
-  then
-    (* From RFC7540§8.1:
-     *   A HEADERS frame (and associated CONTINUATION frames) can only appear
-     *   at the start or end of a stream. An endpoint that receives a HEADERS
-     *   frame without the END_STREAM flag set after receiving a final
-     *   (non-informational) status code MUST treat the corresponding request
-     *   or response as malformed (Section 8.1.2.6). *)
-    let message =
-      "HEADERS frames containing trailers must set the END_STREAM flag"
-    in
-    set_error_and_handle t respd (`Malformed_response message) ProtocolError
-  else
-    let partial_headers =
-      { Stream.parse_state =
-          AB.parse
-            ~initial_buffer_size:(trailers_buffer_size flags headers_block)
-            (Hpack.Decoder.decode_headers t.hpack_decoder)
-          (* obviously true at this point. *)
-      ; end_stream
-      }
-    in
-    active_response.Respd.trailers_parser <- Some partial_headers;
-    if not Flags.(test_end_header flags)
-    then t.receiving_headers_for_stream <- Some stream_id;
-    (* trailer headers: RFC7230§4.4 *)
-    handle_trailer_headers t stream partial_headers flags headers_block
-
 (* From RFC7540§5.1:
  *   closed: [...] An endpoint that sends a RST_STREAM frame on a stream that
  *   is in the "open" or "half-closed (local)" state could receive any type of
@@ -780,6 +748,47 @@ let discard_headers_frame t frame_header headers_block =
     t.receiving_headers_for_stream <- Some stream_id;
     t.discarding_headers <- Some partial_headers);
   discard_headers_block t partial_headers flags headers_block
+
+let process_trailer_headers t stream active_response frame_header headers_block =
+  let (Scheduler.Stream { descriptor = respd; _ }) = stream in
+  let { Frame.stream_id; flags; _ } = frame_header in
+  let end_stream = Flags.test_end_stream flags in
+  if not end_stream
+  then (
+    (* From RFC7540§8.1:
+     *   A HEADERS frame (and associated CONTINUATION frames) can only appear
+     *   at the start or end of a stream. An endpoint that receives a HEADERS
+     *   frame without the END_STREAM flag set after receiving a final
+     *   (non-informational) status code MUST treat the corresponding request
+     *   or response as malformed (Section 8.1.2.6). *)
+    let message =
+      "HEADERS frames containing trailers must set the END_STREAM flag"
+    in
+    set_error_and_handle t respd (`Malformed_response message) ProtocolError;
+    (* From RFC7540§4.3:
+     *   A receiving endpoint reassembles the header block by concatenating its
+     *   fragments and then decompresses the block to reconstruct the header
+     *   list.
+     *
+     * The block changes the HPACK decoder's table, as it did the server's
+     * encoder's: dropped without being decoded, it leaves the table out of
+     * step, and the blocks that follow decode to other headers. *)
+    discard_headers_frame t frame_header headers_block)
+  else
+    let partial_headers =
+      { Stream.parse_state =
+          AB.parse
+            ~initial_buffer_size:(trailers_buffer_size flags headers_block)
+            (Hpack.Decoder.decode_headers t.hpack_decoder)
+          (* obviously true at this point. *)
+      ; end_stream
+      }
+    in
+    active_response.Respd.trailers_parser <- Some partial_headers;
+    if not Flags.(test_end_header flags)
+    then t.receiving_headers_for_stream <- Some stream_id;
+    (* trailer headers: RFC7230§4.4 *)
+    handle_trailer_headers t stream partial_headers flags headers_block
 
 let process_headers_frame t { Frame.frame_header; _ } headers_block =
   let { Frame.stream_id; _ } = frame_header in

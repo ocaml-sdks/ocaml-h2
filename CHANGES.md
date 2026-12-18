@@ -256,6 +256,11 @@ Unreleased
   request's error handler before it closes the response body. A read that
   waited got `on_eof` first, as if the body had ended well, so a body cut
   short looked whole, or malformed trailers were dropped without an error
+- h2 (client): the header block of trailers without END_STREAM, which make
+  the response malformed, is decoded before it is dropped, as for a reset
+  stream: dropped undecoded, it left the HPACK decoder out of step with the
+  server's encoder, and the header blocks that followed, on any stream,
+  could decode to other headers
 
 0.13.0 2024-09-04
 --------------

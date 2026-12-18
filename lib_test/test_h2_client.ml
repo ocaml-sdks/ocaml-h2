@@ -3400,6 +3400,68 @@ module Client_connection_tests = struct
       (Some [ ":status", "200"; "x-late", "header" ])
       (Option.map (fun r -> Headers.to_list r.Response.headers) !response)
 
+  (* Trailers without END_STREAM make the response on stream 1 malformed. Their
+   * block, in a HEADERS frame and a CONTINUATION frame, is decoded all the
+   * same: the headers of stream 3's response, which the encoder gives as
+   * entries of its dynamic table, decode right. *)
+  let test_trailers_without_end_stream_decoded () =
+    let t = create_and_handle_preface () in
+    let request = Request.create ~scheme:"http" `GET "/" in
+    let errors = ref [] in
+    let _body1 =
+      Client_connection.request
+        t
+        request
+        ~flush_headers_immediately:true
+        ~error_handler:(fun e -> errors := e :: !errors)
+        ~response_handler:(fun _ _ -> ())
+    in
+    let response = ref None in
+    let _body3 =
+      Client_connection.request
+        t
+        request
+        ~flush_headers_immediately:true
+        ~error_handler:default_error_handler
+        ~response_handler:(fun r _ -> response := Some r)
+    in
+    let _ = written_frames t in
+    let hpack_encoder = Hpack.Encoder.create 4096 in
+    read_frames
+      t
+      [ headers_frame
+          ~end_header:true
+          (encode_headers hpack_encoder (Headers.of_list [ ":status", "200" ]))
+      ];
+    let block1 =
+      encode_headers hpack_encoder (Headers.of_list [ "x-trailer", "one" ])
+    in
+    let block2 =
+      encode_headers hpack_encoder (Headers.of_list [ "x-other", "two" ])
+    in
+    read_frames
+      t
+      [ headers_frame ~end_header:false block1; continuation_frame block2 ];
+    Alcotest.(check int)
+      "Stream 1's error handler is called"
+      1
+      (List.length !errors);
+    read_frames
+      t
+      [ headers_frame
+          ~stream_id:3l
+          ~end_stream:true
+          ~end_header:true
+          (encode_headers
+             hpack_encoder
+             (Headers.of_list
+                [ ":status", "200"; "x-trailer", "one"; "x-other", "two" ]))
+      ];
+    Alcotest.(check (option (list (pair string string))))
+      "Stream 3's response headers are decoded right"
+      (Some [ ":status", "200"; "x-trailer", "one"; "x-other", "two" ])
+      (Option.map (fun r -> Headers.to_list r.Response.headers) !response)
+
   let test_push_promise_after_reset ~cleanup () =
     let push_handler _ = Alcotest.fail "Unexpected push" in
     with_stream_1_reset ~push_handler ~cleanup (fun t hpack_encoder ->
@@ -5784,6 +5846,9 @@ module Client_connection_tests = struct
     ; ( "HEADERS on a stream reset by the server"
       , `Quick
       , test_headers_after_reset_by_server )
+    ; ( "trailers without END_STREAM, decoded all the same"
+      , `Quick
+      , test_trailers_without_end_stream_decoded )
     ; ( "PUSH_PROMISE on a stream reset by the client"
       , `Quick
       , test_push_promise_after_reset ~cleanup:false )
