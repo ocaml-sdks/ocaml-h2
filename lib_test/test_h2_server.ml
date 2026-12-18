@@ -1386,6 +1386,36 @@ module Server_connection_tests = struct
       `Close
       (next_read_operation t)
 
+  let test_headers_on_half_closed_stream () =
+    let reqs = ref 0 in
+    let t =
+      create_and_handle_preface ~error_handler (fun reqd ->
+        incr reqs;
+        Reqd.respond_with_string reqd (Response.create `OK) "")
+    in
+    let req1 = request_to_string (Request.create ~scheme:"http" `GET "/") in
+    (* Second HEADERS on stream 1 after END_STREAM must be a connection
+       error. *)
+    read_string t (req1 ^ req1);
+    Alcotest.(check int) "Only first request processed" 1 !reqs;
+    (match next_write_operation t with
+    | `Write iovecs ->
+      let frames = parse_frames (Write_operation.iovecs_to_string iovecs) in
+      let has_goaway =
+        List.exists
+          (fun Frame.{ frame_header = { frame_type; _ }; _ } ->
+             frame_type = Frame.FrameType.GoAway)
+          frames
+      in
+      Alcotest.(check bool) "GOAWAY sent for STREAM_CLOSED" true has_goaway;
+      report_write_result t (`Ok (IOVec.lengthv iovecs))
+    | _ -> Alcotest.fail "Expected GOAWAY write");
+    Alcotest.check
+      read_operation
+      "Reader closed with connection error"
+      `Close
+      (next_read_operation t)
+
   (* TODO: test graceful shutdown, allowing lower numbered streams to
      complete. *)
   let suite =
@@ -1452,6 +1482,9 @@ module Server_connection_tests = struct
     ; ( "second HEADERS after malformed initial HEADERS"
       , `Quick
       , test_headers_after_malformed_headers )
+    ; ( "second HEADERS on half-closed stream is connection error"
+      , `Quick
+      , test_headers_on_half_closed_stream )
     ]
 end
 
