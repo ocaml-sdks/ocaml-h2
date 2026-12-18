@@ -9,6 +9,11 @@ Unreleased
   window, also once the stream is no longer tracked; a PUSH_PROMISE frame on
   such a stream gets its promised stream reset. No stream-level WINDOW_UPDATE
   is sent for a reset stream when its response body is read
+- h2 (client): the header block of trailers without END_STREAM, which make
+  the response malformed, is decoded before it is dropped, as for a reset
+  stream: dropped undecoded, it left the HPACK decoder out of step with the
+  server's encoder, and the header blocks that followed, on any stream,
+  could decode to other headers
 
 0.13.0 2024-09-04
 --------------
