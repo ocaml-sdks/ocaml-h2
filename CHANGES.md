@@ -261,6 +261,10 @@ Unreleased
   stream: dropped undecoded, it left the HPACK decoder out of step with the
   server's encoder, and the header blocks that followed, on any stream,
   could decode to other headers
+- h2: the streams are gone through in the order of their identifiers, as
+  when the client fails them all at an unexpected end of the input, or when
+  a SETTINGS frame changes their windows, rather than in the order of a
+  randomized table, which changed from one run to the next
 
 0.13.0 2024-09-04
 --------------
