@@ -2409,6 +2409,101 @@ module Server_connection_tests = struct
       [ "WINDOW_UPDATE 0 32768" ]
       (written_frames t)
 
+  let test_request_trailers_before_response () =
+    let reqd_ref = ref None in
+    let request_handler reqd = reqd_ref := Some reqd in
+    let t = create_and_handle_preface ~error_handler request_handler in
+    let request = Request.create ~scheme:"http" `POST "/" in
+    read_request ~body:"yes" t request;
+    let hpack_encoder = Hpack.Encoder.create 4096 in
+    let f = Faraday.create 64 in
+    Hpack.Encoder.encode_header
+      hpack_encoder
+      f
+      { Hpack.name = "x-trailer"; value = "ok"; sensitive = false };
+    let block = Faraday.serialize_to_bigstring f in
+    let trailers_frame =
+      { Frame.frame_header =
+          { payload_length = Bigstringaf.length block
+          ; stream_id = 1l
+          ; flags = Flags.(default_flags |> set_end_stream |> set_end_header)
+          ; frame_type = Headers
+          }
+      ; frame_payload = Frame.Headers (Priority.default_priority, block)
+      }
+    in
+    read_frames t [ trailers_frame ];
+    let reqd = Option.get !reqd_ref in
+    Reqd.respond_with_string reqd (Response.create `OK) "done";
+    match next_write_operation t with
+    | `Write iovecs ->
+      let frames = parse_frames (Write_operation.iovecs_to_string iovecs) in
+      Alcotest.(check (list int))
+        "Response HEADERS and DATA sent after request trailers"
+        Frame.FrameType.[ serialize Headers; serialize Data ]
+        (List.map
+           (fun Frame.{ frame_header = { frame_type; _ }; _ } ->
+              Frame.FrameType.serialize frame_type)
+           frames);
+      report_write_result t (`Ok (IOVec.lengthv iovecs));
+      writer_yields t
+    | _ -> Alcotest.fail "Expected response write after request trailers"
+
+  let test_request_trailers_continuation () =
+    let reqd_ref = ref None in
+    let request_handler reqd = reqd_ref := Some reqd in
+    let t = create_and_handle_preface ~error_handler request_handler in
+    let request = Request.create ~scheme:"http" `POST "/" in
+    read_request ~body:"yes" t request;
+    let hpack_encoder = Hpack.Encoder.create 4096 in
+    let f = Faraday.create 64 in
+    Hpack.Encoder.encode_header
+      hpack_encoder
+      f
+      { Hpack.name = "x-trailer"; value = "split"; sensitive = false };
+    let block = Faraday.serialize_to_bigstring f in
+    let half = Bigstringaf.length block / 2 in
+    let part1 = Bigstringaf.sub block ~off:0 ~len:half in
+    let part2 =
+      Bigstringaf.sub block ~off:half ~len:(Bigstringaf.length block - half)
+    in
+    let trailers_hdr =
+      { Frame.frame_header =
+          { payload_length = Bigstringaf.length part1
+          ; stream_id = 1l
+          ; flags = Flags.(default_flags |> set_end_stream)
+          ; frame_type = Headers
+          }
+      ; frame_payload = Frame.Headers (Priority.default_priority, part1)
+      }
+    in
+    let trailers_cont =
+      { Frame.frame_header =
+          { payload_length = Bigstringaf.length part2
+          ; stream_id = 1l
+          ; flags = Flags.(default_flags |> set_end_header)
+          ; frame_type = Continuation
+          }
+      ; frame_payload = Frame.Continuation part2
+      }
+    in
+    read_frames t [ trailers_hdr; trailers_cont ];
+    let reqd = Option.get !reqd_ref in
+    Reqd.respond_with_string reqd (Response.create `OK) "ok";
+    match next_write_operation t with
+    | `Write iovecs ->
+      let frames = parse_frames (Write_operation.iovecs_to_string iovecs) in
+      Alcotest.(check (list int))
+        "Response sent after CONTINUATION request trailers"
+        Frame.FrameType.[ serialize Headers; serialize Data ]
+        (List.map
+           (fun Frame.{ frame_header = { frame_type; _ }; _ } ->
+              Frame.FrameType.serialize frame_type)
+           frames);
+      report_write_result t (`Ok (IOVec.lengthv iovecs));
+      writer_yields t
+    | _ -> Alcotest.fail "Expected response write after CONTINUATION trailers"
+
   let suite =
     [ "initial reader state", `Quick, test_initial_reader_state
     ; "shutdown reader closed", `Quick, test_reader_is_closed_after_eof
@@ -2531,6 +2626,12 @@ module Server_connection_tests = struct
     ; ( "close stream refunds connection window after early response"
       , `Quick
       , test_close_stream_refunds_window_early_response )
+    ; ( "request trailers before response keep stream half-closed"
+      , `Quick
+      , test_request_trailers_before_response )
+    ; ( "request trailers split across HEADERS and CONTINUATION"
+      , `Quick
+      , test_request_trailers_continuation )
     ]
 end
 

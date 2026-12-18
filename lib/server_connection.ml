@@ -464,8 +464,15 @@ let handle_headers_block
           headers)
       else if Headers.trailers_valid headers
       then (
+        active_stream.Reqd.trailers_parser <- None;
         Reqd.deliver_trailer_headers reqd headers;
         let request_body = Reqd.request_body reqd in
+        (match reqd.state with
+        | Active (Open (ActiveMessage request_info), active_stream) ->
+          if Reqd.requires_output reqd
+          then reqd.state <- Active (HalfClosed request_info, active_stream)
+          else Stream.finish_stream reqd Finished
+        | _ -> ());
         Body.Reader.close request_body)
       else
         (* From RFC7540§8.1.2.1:
@@ -667,8 +674,7 @@ let process_headers_frame t { Frame.frame_header; _ } ~priority headers_block =
           stream
           active_stream
           frame_header
-          headers_block;
-        Stream.finish_stream reqd Finished
+          headers_block
       | Active (HalfClosed _, _)
       (* From RFC7540§5.1:
        *   half-closed (remote): [...] If an endpoint receives additional
