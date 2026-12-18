@@ -353,8 +353,13 @@ module Make (Streamd : StreamDescriptor) = struct
     | Some (Stream { descriptor; _ }) -> Some descriptor
     | None -> None
 
+  (* In the order of the stream identifiers: the table is randomized, against
+   * hash flooding, and its own order changes from one run to the next. [f]
+   * may change the table. *)
   let iter (Connection { all_streams; _ }) ~f =
-    StreamsTbl.iter (fun _id stream -> f stream) all_streams
+    StreamsTbl.fold (fun id stream acc -> (id, stream) :: acc) all_streams []
+    |> List.sort (fun (a, _) (b, _) -> Int32.compare a b)
+    |> List.iter (fun (_, stream) -> f stream)
 
   let allowed_to_transmit (Connection root) (Stream stream) =
     Int32.compare root.flow 0l > 0 && Int32.compare stream.flow 0l > 0
