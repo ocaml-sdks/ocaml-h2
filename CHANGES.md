@@ -1,6 +1,9 @@
 Unreleased
 --------------
 
+- h2 (server): do not treat a second `HEADERS` frame on a stream whose initial
+  `HEADERS` failed validation (`Open FullHeaders`) as trailers, avoiding an
+  `Assert_failure` in `Reqd.deliver_trailer_headers`
 - h2 (server): support sending 1xx informational responses (e.g.
   `100 Continue`) before the final response
 - h2 (server): reject requests whose total `DATA` payload length is shorter

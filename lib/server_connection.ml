@@ -464,27 +464,24 @@ let handle_headers_block
       else if Headers.trailers_valid headers
       then (
         active_stream.Reqd.trailers_parser <- None;
-        let short_body =
-          match reqd.state with
-          | Active (Open (ActiveMessage request_info), _) ->
-            (match Message.body_length request_info.request.headers with
+        match reqd.state with
+        | Active (Open (ActiveMessage request_info), active_stream) ->
+          let short_body =
+            match Message.body_length request_info.request.headers with
             | `Fixed len ->
               Int64.compare request_info.request_body_bytes len < 0
-            | `Unknown | `Error _ -> false)
-          | _ -> false
-        in
-        if short_body
-        then set_error_and_handle t reqd `Bad_request ProtocolError
-        else (
-          Reqd.deliver_trailer_headers reqd headers;
-          let request_body = Reqd.request_body reqd in
-          (match reqd.state with
-          | Active (Open (ActiveMessage request_info), active_stream) ->
+            | `Unknown | `Error _ -> false
+          in
+          if short_body
+          then set_error_and_handle t reqd `Bad_request ProtocolError
+          else (
+            Reqd.deliver_trailer_headers reqd headers;
+            let request_body = Reqd.request_body reqd in
             if Reqd.requires_output reqd
             then reqd.state <- Active (HalfClosed request_info, active_stream)
-            else Stream.finish_stream reqd Finished
-          | _ -> ());
-          Body.Reader.close request_body))
+            else Stream.finish_stream reqd Finished;
+            Body.Reader.close request_body)
+        | _ -> ())
       else
         (* From RFC7540§8.1.2.1:
          *   Pseudo-header fields MUST NOT appear in trailers. Endpoints MUST
@@ -679,7 +676,7 @@ let process_headers_frame t { Frame.frame_header; _ } ~priority headers_block =
         assert false
       (* if we're getting a HEADERS frame at this point, they must be
        * trailers, and the END_STREAM flag needs to be set. *)
-      | Active (Open (FullHeaders | ActiveMessage _), active_stream) ->
+      | Active (Open (ActiveMessage _), active_stream) ->
         process_trailer_headers
           t
           stream
@@ -703,7 +700,7 @@ let process_headers_frame t { Frame.frame_header; _ } ~priority headers_block =
        *   RST_STREAM, PRIORITY, or WINDOW_UPDATE on a stream in this state
        *   MUST be treated as a connection error (Section 5.4.1) of type
        *   PROTOCOL_ERROR. *)
-      | Reserved _ | Closed _ ->
+      | Active (Open FullHeaders, _) | Reserved _ | Closed _ ->
         (* From RFC7540§5.1:
          *   Similarly, an endpoint that receives any frames after receiving
          *   a frame with the END_STREAM flag set MUST treat that as a
