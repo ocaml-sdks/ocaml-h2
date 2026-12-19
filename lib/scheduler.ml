@@ -416,6 +416,17 @@ module Make (Streamd : StreamDescriptor) = struct
   let allowed_to_transmit (Connection root) (Stream stream) =
     Int32.compare root.flow 0l > 0 && Int32.compare stream.flow 0l > 0
 
+  let try_consume_send_window (Connection root) (Stream stream) len =
+    let len32 = Int32.of_int len in
+    if
+      Int32.compare root.flow len32 >= 0
+      && Int32.compare stream.flow len32 >= 0
+    then (
+      root.flow <- Int32.sub root.flow len32;
+      stream.flow <- Int32.sub stream.flow len32;
+      true)
+    else false
+
   let allowed_to_receive (Connection root) (Stream stream) size =
     size <= root.inflow && size <= stream.inflow
 

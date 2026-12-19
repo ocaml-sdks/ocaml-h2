@@ -1803,7 +1803,7 @@ let create ?(config = Config.default) ?push_handler ~error_handler () =
      send_window_update t t.streams diff);
   t
 
-let create_and_add_stream t ~error_handler =
+let create_and_add_stream_node t ~error_handler =
   let max_frame_size = t.settings.max_frame_size in
   t.current_stream_id <- Int32.add t.current_stream_id 2l;
   let stream_id = t.current_stream_id in
@@ -1816,7 +1816,7 @@ let create_and_add_stream t ~error_handler =
       (on_close_stream t stream_id)
   in
   (* TODO: custom priority *)
-  let _stream : Scheduler.nonroot Scheduler.node =
+  let stream_node : Scheduler.nonroot Scheduler.node =
     Scheduler.add
       t.streams
       ~priority:Priority.default_priority
@@ -1824,7 +1824,10 @@ let create_and_add_stream t ~error_handler =
       ~initial_recv_window_size:t.config.initial_window_size
       respd
   in
-  respd
+  respd, stream_node
+
+let create_and_add_stream t ~error_handler =
+  fst (create_and_add_stream_node t ~error_handler)
 
 (* Meant to be called after receiving an HTTP/1.1 `101 Switching_protocols`
  * response upgrading to HTTP/2. *)
@@ -1979,6 +1982,110 @@ let request
       request
       ~error_handler
       ~response_handler
+
+let request_with_string
+      t
+      ?(flush_headers_immediately = true)
+      ?(trailers_handler = ignore)
+      request
+      body
+      ~error_handler
+      ~response_handler
+  =
+  if is_going_away t
+  then (
+    error_handler
+      (`Protocol_error (Error_code.RefusedStream, "connection going away"));
+    Body.Writer.create_empty ~writer:t.writer)
+  else
+    let len = String.length body in
+    if len = 0
+    then
+      open_request
+        t
+        ~flush_headers_immediately
+        ~end_stream:true
+        ~trailers_handler
+        request
+        ~error_handler
+        ~response_handler
+    else if len <= t.settings.max_frame_size
+    then (
+      let respd, stream_node = create_and_add_stream_node t ~error_handler in
+      let headers_info =
+        Writer.make_frame_info
+          ~max_frame_size:t.settings.max_frame_size
+          ~flags:Flags.default_flags
+          respd.id
+      in
+      if Scheduler.try_consume_send_window t.streams stream_node len
+      then (
+        let request_body =
+          Body.Writer.create
+            ~stream_id:respd.id
+            Bigstringaf.empty
+            ~writer:t.writer
+        in
+        Body.Writer.close request_body;
+        Writer.write_request_headers
+          t.writer
+          t.hpack_encoder
+          ~priority:Priority.default_priority
+          headers_info
+          request;
+        let data_info =
+          Writer.make_frame_info
+            ~max_frame_size:t.settings.max_frame_size
+            ~flags:Flags.(set_end_stream default_flags)
+            respd.id
+        in
+        Writer.write_data t.writer data_info body;
+        let active_request =
+          { Respd.request; request_body; response_handler; trailers_handler }
+        in
+        respd.state <- Active (HalfClosed WaitingForPeer, active_request);
+        Writer.unyield t.writer;
+        t.active_streams <- t.active_streams + 1;
+        Writer.wakeup t.writer;
+        request_body)
+      else (
+        let request_body =
+          Body.Writer.create
+            ~stream_id:respd.id
+            (Bigstringaf.create (min t.config.request_body_buffer_size len))
+            ~writer:t.writer
+            ~on_ready:(fun () -> Stream.on_ready respd)
+        in
+        Writer.write_request_headers
+          t.writer
+          t.hpack_encoder
+          ~priority:Priority.default_priority
+          headers_info
+          request;
+        let active_request =
+          { Respd.request; request_body; response_handler; trailers_handler }
+        in
+        respd.state <- Active (Open WaitingForPeer, active_request);
+        if not flush_headers_immediately then Writer.yield t.writer;
+        t.active_streams <- t.active_streams + 1;
+        Body.Writer.write_string request_body body;
+        Body.Writer.close request_body;
+        Writer.wakeup t.writer;
+        request_body))
+    else
+      let request_body =
+        open_request
+          t
+          ~flush_headers_immediately
+          ~end_stream:false
+          ~trailers_handler
+          request
+          ~error_handler
+          ~response_handler
+      in
+      Body.Writer.write_string request_body body;
+      Body.Writer.close request_body;
+      request_body
 
 let cancel_request t ?(error_code = Error_code.Cancel) request_body =
   match Scheduler.find t.streams (Body.Writer.stream_id request_body) with
