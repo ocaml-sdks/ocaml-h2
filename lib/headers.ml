@@ -48,9 +48,11 @@ let empty : t = []
 let of_rev_list hs =
   List.map (fun (name, value) -> { name; value; sensitive = false }) hs
 
-let of_list t = of_rev_list (List.rev t)
+let of_list t =
+  List.rev_map (fun (name, value) -> { name; value; sensitive = false }) t
+
 let to_rev_list t = List.map (fun { name; value; _ } -> name, value) t
-let to_list t = List.rev (to_rev_list t)
+let to_list t = List.rev_map (fun { name; value; _ } -> name, value) t
 let to_hpack_list t = List.rev t
 
 exception Local
