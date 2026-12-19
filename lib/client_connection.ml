@@ -1255,7 +1255,7 @@ let create ?(config = Config.default) ?push_handler ~error_handler () =
             ~max_frame_size:settings.max_frame_size
             connection_preface_handler
             frame_handler
-      ; writer = Writer.create settings.max_frame_size
+      ; writer = Writer.create (max 0x10000 (settings.max_frame_size + 9))
       ; streams =
           Scheduler.make_root ()
           (* From RFC7540§4.3:
