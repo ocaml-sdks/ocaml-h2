@@ -169,13 +169,15 @@ let report_error t = function
       wakeup_writer t)
   | StreamError (stream_id, error) ->
     (match Scheduler.find t.streams stream_id with
-    | Some reqd -> Stream.reset_stream reqd error
-    | None ->
+    | Some reqd when not (Stream.is_idle reqd) -> Stream.reset_stream reqd error
+    | Some _ | None ->
       if not (was_closed_or_implicitly_closed t stream_id)
       then
-        (* Possible if the stream was going to enter the Idle state (first time
-         * we saw e.g. a PRIORITY frame for it) but had e.g. a
-         * FRAME_SIZE_ERROR. *)
+        (* Possible if the stream is in the Idle state (e.g. a PRIORITY frame
+         * with a FRAME_SIZE_ERROR or self-dependency). Sending RST_STREAM
+         * without transitioning an Idle stream to Closed avoids leaving a
+         * Closed entry with id > max_client_stream_id whose state would flip
+         * back to Idle once TTL expires. *)
         let frame_info = Writer.make_frame_info stream_id in
         Writer.write_rst_stream t.writer frame_info error);
     wakeup_writer t
