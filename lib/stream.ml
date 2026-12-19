@@ -112,6 +112,7 @@ type ('state, 'error, 'error_handler) t =
   ; mutable state : 'state
     (* The largest frame payload we're allowed to write. *)
   ; mutable max_frame_size : int
+  ; mutable trailers : Headers.t option
   ; on_close : active:bool -> closed -> unit
   }
   constraint 'state = (_, _, _) state
@@ -127,6 +128,7 @@ let create id ~max_frame_size writer error_handler on_close =
   ; state = Idle
   ; error_code = No_error
   ; max_frame_size
+  ; trailers = None
   ; on_close
   }
 
