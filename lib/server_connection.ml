@@ -75,6 +75,7 @@ type t =
      * we haven't eceived an acknowledgment from the client. *)
   ; mutable unacked_settings : int
   ; mutable draining : bool
+  ; mutable goaway_last_stream_id : Stream_identifier.t option
   ; mutable did_send_go_away : bool
     (* The bytes read by the application that are not yet given back to the
      * connection's flow-control window. See {!give_back}. *)
@@ -127,13 +128,11 @@ let report_error t = function
         else Bigstringaf.of_string ~off:0 ~len:(String.length data) data
       in
       let frame_info = Writer.make_frame_info Stream_identifier.connection in
+      let last_stream_id =
+        Option.value t.goaway_last_stream_id ~default:t.max_client_stream_id
+      in
       (* TODO: Only write if not already shutdown. *)
-      Writer.write_go_away
-        t.writer
-        frame_info
-        ~debug_data
-        ~last_stream_id:t.max_client_stream_id
-        error;
+      Writer.write_go_away t.writer frame_info ~debug_data ~last_stream_id error;
       Writer.flush t.writer (fun _reason ->
         (* XXX: We need to allow lower numbered streams to complete before
          * shutting down. *)
@@ -194,6 +193,7 @@ let goaway ?(error = Error_code.NoError) ?(reason = "") t =
     if (not t.draining) && not t.did_send_go_away
     then (
       t.draining <- true;
+      t.goaway_last_stream_id <- Some t.max_client_stream_id;
       let frame_info =
         Writer.make_frame_info
           ~max_frame_size:t.settings.max_frame_size
@@ -269,9 +269,15 @@ let give_back t pending node ~window len =
     0l)
   else pending
 
-let on_close_stream t id ~active (closed : Stream.closed) =
+let on_close_stream t id ~active:_ (closed : Stream.closed) =
+  let counted = ref false in
   (match Scheduler.find t.streams id with
   | Some reqd ->
+    (match reqd.state with
+    | Active ((Open (FullHeaders | ActiveMessage _) | HalfClosed _), _)
+      when Stream_identifier.is_request id ->
+      counted := true
+    | _ -> ());
     (* Give unread queued request-body bytes back to the connection flow-control
      * window: once the stream is closed, [done_reading] no longer credits it.
      * On [Finished], keep the bytes readable in case the handler reads after
@@ -284,7 +290,7 @@ let on_close_stream t id ~active (closed : Stream.closed) =
     if dropped > 0 && not (Writer.is_closed t.writer)
     then send_window_update t t.streams (Int32.of_int dropped)
   | None -> ());
-  if active
+  if !counted
   then (
     (* From RFC7540§5.1.2:
      *   Streams that are in the "open" state or in either of the "half-closed"
@@ -292,7 +298,9 @@ let on_close_stream t id ~active (closed : Stream.closed) =
      *   permitted to open. *)
     t.current_client_streams <- t.current_client_streams - 1;
     if t.draining && t.current_client_streams = 0
-    then Writer.flush t.writer (fun _reason -> shutdown t));
+    then (
+      Writer.flush t.writer (fun _reason -> shutdown t);
+      wakeup_writer t));
   Scheduler.mark_for_removal t.streams id closed
 
 let create_push_stream t parent_stream_id =
@@ -454,25 +462,14 @@ let deliver_decoded_headers
   =
   let (Scheduler.Stream { descriptor = reqd; _ }) = stream in
   if not is_trailers
-  then
+  then (
+    (* Always advance [max_client_stream_id], even while draining, so a
+     * refused stream cannot flip back to Idle once its Closed TTL expires.
+     * [goaway_last_stream_id] freezes the value advertised in GOAWAY. *)
+    t.max_client_stream_id <- reqd.Stream.id;
     if t.draining
-    then (
-      t.current_client_streams <- t.current_client_streams + 1;
-      report_stream_error t reqd.Stream.id Error_code.RefusedStream)
-    else (
-      (* Note:
-       *   the highest stream identifier that the server has seen is set here
-       *   (as opposed to when the stream was first opened - when handling
-       *   the first HEADERS frame) because it refers to the highest stream
-       *   identifier that the server will process.
-       *
-       * From RFC7540§6.8:
-       *   The last stream identifier in the GOAWAY frame contains the
-       *   highest-numbered stream identifier for which the sender of the
-       *   GOAWAY frame might have taken some action on or might yet take
-       *   action on. All streams up to and including the identified stream
-       *   might have been processed in some way. *)
-      t.max_client_stream_id <- reqd.Stream.id;
+    then report_stream_error t reqd.Stream.id Error_code.RefusedStream
+    else
       (* `handle_headers` will take care of transitioning the stream state *)
       handle_headers t ~end_stream stream active_stream headers)
   else if Headers.trailers_valid headers
@@ -1441,6 +1438,7 @@ let create_generic ~h2c ~config ~error_handler request_handler =
       ; max_pushed_stream_id = 0l
       ; receiving_headers_for_stream = None
       ; draining = false
+      ; goaway_last_stream_id = None
       ; did_send_go_away = false
       ; unacked_settings = 0
       ; connection_credit = 0l
