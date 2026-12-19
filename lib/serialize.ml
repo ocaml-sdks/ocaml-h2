@@ -732,7 +732,9 @@ module Writer = struct
       let free = cap - t.data_pos in
       if free < max_frame && Faraday.has_pending_output t.encoder
       then 0
-      else max 1 (min 0x10000 (free - max_frame))
+      else
+        let max_payload = max 1 (max_frame - 9) in
+        min 0x10000 (max max_payload (free - 4096))
 
   let report_result t result =
     match result with
