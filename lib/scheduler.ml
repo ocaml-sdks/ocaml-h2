@@ -121,7 +121,7 @@ module Make (Streamd : StreamDescriptor) = struct
         type t = stream
 
         let compare (Stream { t = t1; _ }) (Stream { t = t2; _ }) =
-          compare t1 t2
+          Int.compare t1 t2
       end)
 
   and CleanupQueue : (Psq.S with type k = Int32.t and type p = int) =
