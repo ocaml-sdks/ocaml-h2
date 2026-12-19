@@ -48,9 +48,11 @@ let empty : t = []
 let of_rev_list hs =
   List.map (fun (name, value) -> { name; value; sensitive = false }) hs
 
-let of_list t = of_rev_list (List.rev t)
+let of_list t =
+  List.rev_map (fun (name, value) -> { name; value; sensitive = false }) t
+
 let to_rev_list t = List.map (fun { name; value; _ } -> name, value) t
-let to_list t = List.rev (to_rev_list t)
+let to_list t = List.rev_map (fun { name; value; _ } -> name, value) t
 let to_hpack_list t = List.rev t
 
 exception Local
@@ -188,22 +190,26 @@ end
  * The name is a token, not empty, in lowercase, after the colon of a
  * pseudo-header field. This excludes the characters above, and also the
  * delimiters, such as '{' or '"', as HTTP/1.1 parsers do. *)
+let field_name_chars =
+  String.init 256 (fun code ->
+    match Char.chr code with
+    | 'a' .. 'z'
+    | '0' .. '9'
+    | '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_'
+    | '`' | '|' | '~' ->
+      '\001'
+    | _ -> '\000')
+
+let rec valid_field_name_loop name i len =
+  i >= len
+  || (String.unsafe_get field_name_chars (Char.code (String.unsafe_get name i))
+      = '\001'
+     && valid_field_name_loop name (i + 1) len)
+
 let valid_field_name name =
   let len = String.length name in
   let start = if Pseudo.is_pseudo name then 1 else 0 in
-  len > start
-  &&
-  let rec loop i =
-    i >= len
-    || ((match String.unsafe_get name i with
-          | 'a' .. 'z' | '0' .. '9' -> true
-          | '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^'
-          | '_' | '`' | '|' | '~' ->
-            true
-          | _ -> false)
-       && loop (i + 1))
-  in
-  loop start
+  len > start && valid_field_name_loop name start len
 
 (* From RFC9113§8.2.1:
  *   A field value MUST NOT contain the zero value (ASCII NUL, 0x00), line
@@ -212,8 +218,15 @@ let valid_field_name name =
  *
  * The same section also forbids whitespace at the start and the end of a
  * value; that is not checked, as some servers send it. *)
+let rec valid_field_value_loop value i len =
+  i >= len
+  ||
+  match String.unsafe_get value i with
+  | '\000' | '\n' | '\r' -> false
+  | _ -> valid_field_value_loop value (i + 1) len
+
 let valid_field_value value =
-  not (String.exists (fun c -> c = '\000' || c = '\n' || c = '\r') value)
+  valid_field_value_loop value 0 (String.length value)
 
 (* From RFC9113§8.2.2:
  *   An endpoint MUST NOT generate an HTTP/2 message containing

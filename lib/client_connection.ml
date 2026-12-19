@@ -96,7 +96,15 @@ let is_closed t = Reader.is_closed t.reader && Writer.is_closed t.writer
 let shutdown_reader t = Reader.force_close t.reader
 
 let flush_request_body t =
-  Scheduler.flush t.streams (t.current_stream_id, t.max_pushed_stream_id)
+  let max_frame = t.settings.max_frame_size + 9 in
+  let free = Writer.free_bytes_in_buffer t.writer in
+  if free >= max_frame || not (Writer.has_pending_output t.writer)
+  then
+    let budget = max 1 (min 0x10000 (free - max_frame)) in
+    Scheduler.flush
+      ~budget
+      t.streams
+      (t.current_stream_id, t.max_pushed_stream_id)
 
 let shutdown_writer t =
   flush_request_body t;
@@ -1745,7 +1753,7 @@ let create ?(config = Config.default) ?push_handler ~error_handler () =
             ~max_frame_size:settings.max_frame_size
             connection_preface_handler
             frame_handler
-      ; writer = Writer.create (max 0x10000 (settings.max_frame_size + 9))
+      ; writer = Writer.create (max 0x18000 (settings.max_frame_size + 9))
       ; streams =
           Scheduler.make_root ()
           (* From RFC7540§4.3:
@@ -2048,7 +2056,7 @@ let request_with_string
         t.active_streams <- t.active_streams + 1;
         Writer.wakeup t.writer;
         request_body)
-      else (
+      else
         let request_body =
           Body.Writer.create
             ~stream_id:respd.id
@@ -2071,7 +2079,7 @@ let request_with_string
         Body.Writer.write_string request_body body;
         Body.Writer.close request_body;
         Writer.wakeup t.writer;
-        request_body))
+        request_body)
     else
       let request_body =
         open_request

@@ -666,6 +666,8 @@ module Writer = struct
 
   let is_closed t = Faraday.is_closed t.encoder
   let drained_bytes t = t.drained_bytes
+  let free_bytes_in_buffer t = Faraday.free_bytes_in_buffer t.encoder
+  let has_pending_output t = Faraday.has_pending_output t.encoder
 
   let report_result t result =
     match result with

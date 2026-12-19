@@ -135,7 +135,7 @@ module Make (Streamd : StreamDescriptor) = struct
         type t = stream
 
         let compare (Stream { t = t1; _ }) (Stream { t = t2; _ }) =
-          compare t1 t2
+          Int.compare t1 t2
       end)
 
   include PriorityTreeNode
@@ -419,8 +419,7 @@ module Make (Streamd : StreamDescriptor) = struct
   let try_consume_send_window (Connection root) (Stream stream) len =
     let len32 = Int32.of_int len in
     if
-      Int32.compare root.flow len32 >= 0
-      && Int32.compare stream.flow len32 >= 0
+      Int32.compare root.flow len32 >= 0 && Int32.compare stream.flow len32 >= 0
     then (
       root.flow <- Int32.sub root.flow len32;
       stream.flow <- Int32.sub stream.flow len32;
@@ -523,7 +522,8 @@ module Make (Streamd : StreamDescriptor) = struct
           then activate node
           else if not (Streamd.requires_output stream.descriptor)
           then implicitly_close_idle_stream stream.descriptor max_seen_ids;
-          loop (n - 1) (budget - written)
+          let cost = if written > 0 then written + 9 else 0 in
+          loop (n - 1) (budget - cost)
     in
     loop (Queue.length root.ready) budget
 
@@ -558,8 +558,8 @@ module Make (Streamd : StreamDescriptor) = struct
    * streams go out in one write operation. *)
   let write_budget = 0x10000
 
-  let flush t max_seen_ids =
-    let budget = ref write_budget in
+  let flush ?(budget = write_budget) t max_seen_ids =
+    let budget = ref budget in
     let rec schedule : type a. a node -> int * bool = function
       | Connection _ as p_node ->
         (* The root can never send data. *)
@@ -573,7 +573,7 @@ module Make (Streamd : StreamDescriptor) = struct
              * can't make progress at the moment) and removed from the priority
              * tree altogether. *)
             let written = write t p_node in
-            budget := !budget - written;
+            if written > 0 then budget := !budget - written - 9;
             written)
           else 0
         in
@@ -638,7 +638,7 @@ module Make (Streamd : StreamDescriptor) = struct
 
     if prioritized t
     then ignore (schedule t)
-    else flush_ready t max_seen_ids ~budget:write_budget;
+    else flush_ready t max_seen_ids ~budget:!budget;
     tick_closed_streams t
 
   (* XXX(anmonteiro): Consider using `optint` for this?
