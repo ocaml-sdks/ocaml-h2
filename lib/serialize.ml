@@ -85,18 +85,20 @@ let write_frame_padding_suffix t info =
   if pad_length > 0
   then schedule_bigstring ~off:0 ~len:pad_length t info.padding
 
-let write_data_frame t ?off ?len info body =
-  let length = match len with Some len -> len | None -> String.length body in
-  write_frame_header_with_padding t info ~frame_type:0 ~payload_length:length;
-  write_string t ?off ~len:length body;
-  write_frame_padding_suffix t info
-
-let schedule_data_frame t info ?off ?len bstr =
+let write_data_frame t ?(off = 0) ?len info body =
   let length =
-    match len with Some len -> len | None -> Bigstringaf.length bstr
+    match len with Some len -> len | None -> String.length body - off
   in
   write_frame_header_with_padding t info ~frame_type:0 ~payload_length:length;
-  schedule_bigstring t ?off ~len:length bstr;
+  write_string t ~off ~len:length body;
+  write_frame_padding_suffix t info
+
+let schedule_data_frame t info ?(off = 0) ?len bstr =
+  let length =
+    match len with Some len -> len | None -> Bigstringaf.length bstr - off
+  in
+  write_frame_header_with_padding t info ~frame_type:0 ~payload_length:length;
+  schedule_bigstring t ~off ~len:length bstr;
   write_frame_padding_suffix t info
 
 let write_priority t { Priority.exclusive; stream_dependency; weight } =
@@ -343,7 +345,7 @@ module Writer = struct
     if not (is_closed t.encoder)
     then
       let total_length =
-        match len with Some len -> len | None -> String.length str
+        match len with Some len -> len | None -> String.length str - off
       in
       let { max_frame_payload; _ } = frame_info in
       if max_frame_payload < total_length
@@ -373,7 +375,7 @@ module Writer = struct
     if not (is_closed t.encoder)
     then
       let total_length =
-        match len with Some len -> len | None -> Bigstringaf.length bstr
+        match len with Some len -> len | None -> Bigstringaf.length bstr - off
       in
       let { max_frame_payload; _ } = frame_info in
       if max_frame_payload < total_length
