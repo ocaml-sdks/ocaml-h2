@@ -122,10 +122,7 @@ let request_body (t : t) =
       "h2.Reqd.request_body: Promised requests must not include a request body"
   | Closed _ -> failwith "h2.Reqd.request_body: Stream already closed"
 
-let request_trailers (t : t) =
-  match t.state with
-  | Active (_, { trailers; _ }) | Reserved (_, { trailers; _ }) -> trailers
-  | Idle | Closed _ -> None
+let request_trailers (t : t) = t.trailers
 
 let response (t : t) =
   match t.state with
@@ -607,5 +604,6 @@ let deliver_trailer_headers (t : t) headers =
   | Active (Open (PartialHeaders _ | FullHeaders), _) -> assert false
   | Active ((Open (ActiveMessage _) | HalfClosed _), stream) ->
     (* TODO: call the schedule_trailers callback *)
+    t.trailers <- Some headers;
     stream.trailers <- Some headers
   | _ -> assert false

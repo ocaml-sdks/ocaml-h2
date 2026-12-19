@@ -112,6 +112,7 @@ type ('state, 'error, 'error_handler) t =
   ; mutable state : 'state
     (* The largest frame payload we're allowed to write. *)
   ; mutable max_frame_size : int
+  ; mutable trailers : Headers.t option
   ; on_close : active:bool -> closed -> unit
   ; (* Called when the stream may have gained something to send. The
      * scheduler sets it when the stream is added, so that it puts the stream
@@ -131,6 +132,7 @@ let create id ~max_frame_size writer error_handler on_close =
   ; state = Idle
   ; error_code = No_error
   ; max_frame_size
+  ; trailers = None
   ; on_close
   ; on_ready = ignore
   }
