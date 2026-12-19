@@ -117,6 +117,13 @@ let parse_frame_header =
 let parse_padded_payload { Frame.payload_length; flags; _ } parser =
   if Flags.test_padded flags
   then
+    if payload_length = 0
+    then
+      return
+        (connection_error
+           FrameSizeError
+           "Padded frame must be at least 1 octet")
+    else
     any_uint8 >>= fun pad_length ->
     (* From RFC7540§6.1:
      *   Pad Length: An 8-bit field containing the length of the frame
@@ -192,12 +199,25 @@ let parse_headers_frame frame_header =
     let parse_headers length =
       if Flags.test_priority flags
       then
-        lift2
-          (fun priority headers -> Ok (Frame.Headers (priority, headers)))
-          parse_priority
-          (* See RFC7540§6.3:
-           *   Stream Dependency (4 octets) + Weight (1 octet). *)
-          (take_bigstring (length - 5))
+        if length < 5
+        then
+          let err =
+            if Flags.test_padded flags
+            then
+              connection_error ProtocolError "Padding size exceeds payload size"
+            else
+              connection_error
+                FrameSizeError
+                "HEADERS with PRIORITY must be at least 5 octets"
+          in
+          advance length >>| fun () -> err
+        else
+          lift2
+            (fun priority headers -> Ok (Frame.Headers (priority, headers)))
+            parse_priority
+            (* See RFC7540§6.3:
+             *   Stream Dependency (4 octets) + Weight (1 octet). *)
+            (take_bigstring (length - 5))
       else
         lift
           (fun headers_block ->
@@ -281,7 +301,7 @@ let parse_settings_frame { Frame.payload_length; stream_id; flags; _ } =
     Ok (Frame.Settings xs)
 
 let parse_push_promise_frame frame_header =
-  let { Frame.payload_length; stream_id; _ } = frame_header in
+  let { Frame.payload_length; stream_id; flags; _ } = frame_header in
   if Stream_identifier.is_connection stream_id
   then
     (* From RFC7540§6.6:
@@ -293,6 +313,19 @@ let parse_push_promise_frame frame_header =
     connection_error ProtocolError "PUSH must be associated with a stream"
   else
     let parse_push_promise length =
+      if length < 4
+      then
+        let err =
+          if Flags.test_padded flags
+          then
+            connection_error ProtocolError "Padding size exceeds payload size"
+          else
+            connection_error
+              FrameSizeError
+              "PUSH_PROMISE must be at least 4 octets"
+        in
+        advance length >>| fun () -> err
+      else
       lift2
         (fun promised_stream_id fragment ->
            if Stream_identifier.is_connection promised_stream_id

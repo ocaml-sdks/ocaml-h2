@@ -1456,7 +1456,7 @@ let next_read_operation t =
       (* From RFC7540§5.4.2:
        *   A stream error is an error related to a specific stream that does
        *   not affect processing of other streams. *)
-      `Read)
+      if Reader.is_closed t.reader then `Close else `Read)
 
 let read t bs ~off ~len = Reader.read_with_more t.reader bs ~off ~len Incomplete
 
