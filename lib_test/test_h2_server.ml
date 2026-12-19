@@ -1343,6 +1343,57 @@ module Server_connection_tests = struct
       report_write_result t (`Ok (IOVec.lengthv iovecs))
     | _ -> assert false
 
+  let test_stream_error_on_idle_priority_stream () =
+    (* A valid PRIORITY frame adds an Idle node to [t.streams] without advancing
+       [max_client_stream_id]. A subsequent stream error on that Idle stream
+       (such as a PRIORITY frame with length <> 5) must send RST_STREAM without
+       marking the Idle stream Closed; otherwise it would flip between Closed
+       and Idle depending on how many times [next_read_operation] ticks the
+       closed-stream TTL. *)
+    let run ~poll_between =
+      let t =
+        create_and_handle_preface ~error_handler default_request_handler
+      in
+      let good_priority =
+        "000005020000000001000000006f" |> string_of_hex |> bs_of_string
+      in
+      let bad_priority =
+        "00000d020000000001000000006f0060000003010400"
+        |> string_of_hex
+        |> bs_of_string
+      in
+      let data_on_idle =
+        "00000500000000000168656c6c6f" |> string_of_hex |> bs_of_string
+      in
+      ignore
+        (read t ~off:0 ~len:(Bigstringaf.length good_priority) good_priority);
+      ignore (read t ~off:0 ~len:(Bigstringaf.length bad_priority) bad_priority);
+      if poll_between
+      then
+        for _ = 1 to 20 do
+          ignore (next_read_operation t)
+        done;
+      ignore (read t ~off:0 ~len:(Bigstringaf.length data_on_idle) data_on_idle);
+      match next_write_operation t with
+      | `Write iovecs ->
+        let frames = parse_frames (Write_operation.iovecs_to_string iovecs) in
+        report_write_result t (`Ok (IOVec.lengthv iovecs));
+        List.map
+          (fun Frame.{ frame_header = { frame_type; _ }; _ } ->
+             Frame.FrameType.serialize frame_type)
+          frames
+      | _ -> Alcotest.fail "expected RST_STREAM and GOAWAY frames"
+    in
+    let expected = Frame.FrameType.[ serialize RSTStream; serialize GoAway ] in
+    Alcotest.(check (list int))
+      "DATA on idle stream after PRIORITY stream error emits GOAWAY (0 polls)"
+      expected
+      (run ~poll_between:false);
+    Alcotest.(check (list int))
+      "DATA on idle stream after PRIORITY stream error emits GOAWAY (20 polls)"
+      expected
+      (run ~poll_between:true)
+
   (* TODO: test graceful shutdown, allowing lower numbered streams to
      complete. *)
   let suite =
@@ -1406,6 +1457,9 @@ module Server_connection_tests = struct
     ; ( "reset stream before all DATA frames were sent (streaming response)"
       , `Quick
       , test_reset_stream_streaming_response )
+    ; ( "stream error on idle PRIORITY stream does not flip state on TTL"
+      , `Quick
+      , test_stream_error_on_idle_priority_stream )
     ]
 end
 
