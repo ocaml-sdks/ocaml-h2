@@ -86,7 +86,7 @@ let decode_headers_bigstring =
   fun t ?(off = 0) ?len bs ->
     let bs_len = Bigstringaf.length bs in
     let len = match len with Some l -> l | None -> bs_len - off in
-    if off < 0 || len < 0 || off + len > bs_len
+    if off < 0 || len < 0 || len > bs_len - off
     then invalid_arg "Hpack.Decoder.decode_headers_bigstring: invalid bounds";
     let limit = off + len in
     let pos = ref off in
