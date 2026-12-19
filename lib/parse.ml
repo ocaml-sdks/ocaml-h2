@@ -472,6 +472,20 @@ let parse_frame parse_context =
   then commit *> fail "frame size"
   else lift (frame_of_payload frame_header) (parse_frame_payload frame_header)
 
+let can_read_frame_payload
+      { Frame.frame_type; flags; stream_id; payload_length }
+  =
+  match frame_type with
+  | Frame.FrameType.Data ->
+    (not (Stream_identifier.is_connection stream_id))
+    && not (Flags.test_padded flags)
+  | Headers ->
+    (not (Stream_identifier.is_connection stream_id))
+    && (not (Flags.test_padded flags))
+    && not (Flags.test_priority flags)
+  | WindowUpdate -> payload_length = 4
+  | _ -> false
+
 (* The frames that a connection carries the most of, read without Angstrom
  * when their payload is all in [bs] from [off]; [None] for the others, which
  * go through [parse_frame_payload]. *)
@@ -707,42 +721,55 @@ module Reader = struct
     then consumed
     else
       let frame_header = read_frame_header bs off in
-      let consumed = consumed + frame_header_length in
       if frame_too_large t.parse_context frame_header
       then (
         t.parse_state <- Fail (`Error_code Error_code.FrameSizeError);
-        consumed)
+        consumed + frame_header_length)
       else
-        let off = off + frame_header_length
-        and len = len - frame_header_length
-        and payload_length = frame_header.payload_length in
-        let frame =
-          if payload_length <= len
-          then read_frame_payload frame_header bs ~off
-          else None
-        in
-        match frame with
-        | Some frame ->
-          t.frame_handler frame;
-          read_frames
-            t
-            bs
-            ~off:(off + payload_length)
-            ~len:(len - payload_length)
-            more
-            (consumed + payload_length)
-        | None ->
-          let read = read_payload t frame_header bs ~off ~len more in
-          (match t.parse_state with
-          | Initial ->
+        let payload_length = frame_header.payload_length in
+        let body_len = len - frame_header_length in
+        if
+          payload_length > body_len
+          && more = AU.Incomplete
+          && Bigstringaf.length bs >= frame_header_length + payload_length
+          && can_read_frame_payload frame_header
+        then (
+          (* Leave the incomplete frame header and partial payload in the
+           * caller's buffer so the next read delivers the whole frame
+           * directly through [read_frame_payload] without Angstrom or an
+           * intermediate buffer copy. *)
+          t.parse_context.frame_header <- default_frame_header;
+          consumed)
+        else
+          let consumed = consumed + frame_header_length in
+          let off = off + frame_header_length in
+          let frame =
+            if payload_length <= body_len
+            then read_frame_payload frame_header bs ~off
+            else None
+          in
+          match frame with
+          | Some frame ->
+            t.frame_handler frame;
             read_frames
               t
               bs
-              ~off:(off + read)
-              ~len:(len - read)
+              ~off:(off + payload_length)
+              ~len:(body_len - payload_length)
               more
-              (consumed + read)
-          | Fail _ | Partial _ -> consumed + read)
+              (consumed + payload_length)
+          | None ->
+            let read = read_payload t frame_header bs ~off ~len:body_len more in
+            (match t.parse_state with
+            | Initial ->
+              read_frames
+                t
+                bs
+                ~off:(off + read)
+                ~len:(body_len - read)
+                more
+                (consumed + read)
+            | Fail _ | Partial _ -> consumed + read)
 
   let rec read_with_more t bs ~off ~len more =
     let consumed =
