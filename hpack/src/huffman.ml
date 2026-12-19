@@ -67,6 +67,38 @@ let encode t s =
     (* add EOS and padding *)
     Faraday.write_uint8 t (!bits lsr 32))
 
+let decode_bigstring =
+  let[@inline] add_output buffer c =
+    if c <> '\000' then Buffer.add_char buffer c
+  in
+  let[@inline] exists_in_huffman_table token = token <> -1 in
+  fun bs ~off ~len ->
+    let limit = off + len in
+    let buffer = Buffer.create len in
+    let rec loop id accept i =
+      if i < limit
+      then (
+        let input = Char.code (Bigstringaf.unsafe_get bs i) in
+        let index = (id lsl 4) + (input lsr 4) in
+        let id, _, output = Huffman_table.decode_table.(index) in
+        add_output buffer output;
+        if exists_in_huffman_table id
+        then (
+          let index = (id lsl 4) + (input land 0x0f) in
+          let id, accept, output = Huffman_table.decode_table.(index) in
+          add_output buffer output;
+          if exists_in_huffman_table id
+          then loop id accept (i + 1)
+          else Error Decoding_error)
+        else Error Decoding_error)
+      else if not accept
+      then Error Decoding_error
+      else Ok ()
+    in
+    match loop 0 true off with
+    | Ok _ -> Ok (Buffer.contents buffer)
+    | Error e -> Error e
+
 let decode =
   let[@inline] add_output buffer c =
     if c <> '\000' then Buffer.add_char buffer c

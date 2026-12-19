@@ -384,6 +384,25 @@ let handle_headers t ~end_stream stream headers =
       (* Unreachable. This function is only invoked if the stream is active. *)
       assert false)
 
+let deliver_decoded_headers t ~is_trailers ~end_stream stream headers =
+  let (Scheduler.Stream { descriptor = respd; _ }) = stream in
+  if not is_trailers
+  then
+    (* `handle_headers` will take care of transitioning the stream state *)
+    handle_headers t ~end_stream stream headers
+  else if Headers.trailers_valid headers
+  then (
+    Respd.deliver_trailer_headers respd headers;
+    let response_body = Respd.response_body_exn respd in
+    Body.Reader.close response_body)
+  else
+    (* From RFC7540§8.1.2.1:
+     *   Pseudo-header fields MUST NOT appear in trailers. Endpoints MUST
+     *   treat a request or response that contains undefined or invalid
+     *   pseudo-header fields as malformed (Section 8.1.2.6). *)
+    let message = "Pseudo-header fields must not appear in trailers" in
+    set_error_and_handle t respd (`Malformed_response message) ProtocolError
+
 let handle_headers_block
       t
       ?(is_trailers = false)
@@ -393,7 +412,6 @@ let handle_headers_block
       headers_block
   =
   let open AB in
-  let (Scheduler.Stream { descriptor = respd; _ }) = stream in
   let end_headers = Flags.test_end_header flags in
   (* From RFC7540§6.10:
    *   An endpoint receiving HEADERS, PUSH_PROMISE, or CONTINUATION
@@ -408,23 +426,12 @@ let handle_headers_block
     let parse_state' = AB.feed parse_state' `Eof in
     match parse_state' with
     | Done (_, Ok headers) ->
-      if not is_trailers
-      then
-        (* `handle_headers` will take care of transitioning the stream state *)
-        let end_stream = partial_headers.end_stream in
-        handle_headers t ~end_stream stream headers
-      else if Headers.trailers_valid headers
-      then (
-        Respd.deliver_trailer_headers respd headers;
-        let response_body = Respd.response_body_exn respd in
-        Body.Reader.close response_body)
-      else
-        (* From RFC7540§8.1.2.1:
-         *   Pseudo-header fields MUST NOT appear in trailers. Endpoints MUST
-         *   treat a request or response that contains undefined or invalid
-         *   pseudo-header fields as malformed (Section 8.1.2.6). *)
-        let message = "Pseudo-header fields must not appear in trailers" in
-        set_error_and_handle t respd (`Malformed_response message) ProtocolError
+      deliver_decoded_headers
+        t
+        ~is_trailers
+        ~end_stream:partial_headers.end_stream
+        stream
+        headers
     (* From RFC7540§4.3:
      *   A decoding error in a header block MUST be treated as a connection
      *   error (Section 5.4.1) of type COMPRESSION_ERROR. *)
@@ -463,15 +470,28 @@ let handle_first_response_bytes
   =
   let (Scheduler.Stream { descriptor; _ }) = stream in
   let { Frame.flags; stream_id; _ } = frame_header in
-  let partial_headers = create_partial_headers t flags headers_block in
-  let remote_state = Stream.PartialHeaders partial_headers in
-  descriptor.Stream.state <-
-    (if Stream.is_open descriptor
-     then Active (Open remote_state, active_request)
-     else Active (HalfClosed remote_state, active_request));
-  if not (Flags.test_end_header flags)
-  then t.receiving_headers_for_stream <- Some stream_id;
-  handle_headers_block t stream partial_headers flags headers_block
+  if Flags.test_end_header flags
+  then
+    match
+      Hpack.Decoder.decode_headers_bigstring t.hpack_decoder headers_block
+    with
+    | Ok headers ->
+      deliver_decoded_headers
+        t
+        ~is_trailers:false
+        ~end_stream:(Flags.test_end_stream flags)
+        stream
+        headers
+    | Error _ -> report_connection_error t Error_code.CompressionError
+  else
+    let partial_headers = create_partial_headers t flags headers_block in
+    let remote_state = Stream.PartialHeaders partial_headers in
+    descriptor.Stream.state <-
+      (if Stream.is_open descriptor
+       then Active (Open remote_state, active_request)
+       else Active (HalfClosed remote_state, active_request));
+    t.receiving_headers_for_stream <- Some stream_id;
+    handle_headers_block t stream partial_headers flags headers_block
 
 let process_trailer_headers t stream active_response frame_header headers_block =
   let (Scheduler.Stream { descriptor = respd; _ }) = stream in
@@ -489,6 +509,14 @@ let process_trailer_headers t stream active_response frame_header headers_block 
       "HEADERS frames containing trailers must set the END_STREAM flag"
     in
     set_error_and_handle t respd (`Malformed_response message) ProtocolError
+  else if Flags.test_end_header flags
+  then
+    match
+      Hpack.Decoder.decode_headers_bigstring t.hpack_decoder headers_block
+    with
+    | Ok headers ->
+      deliver_decoded_headers t ~is_trailers:true ~end_stream stream headers
+    | Error _ -> report_connection_error t Error_code.CompressionError
   else
     let partial_headers =
       { Stream.parse_state =
@@ -498,8 +526,7 @@ let process_trailer_headers t stream active_response frame_header headers_block 
       }
     in
     active_response.Respd.trailers_parser <- Some partial_headers;
-    if not Flags.(test_end_header flags)
-    then t.receiving_headers_for_stream <- Some stream_id;
+    t.receiving_headers_for_stream <- Some stream_id;
     (* trailer headers: RFC7230§4.4 *)
     handle_trailer_headers t stream partial_headers flags headers_block
 

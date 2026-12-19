@@ -53,6 +53,133 @@ let set_capacity { table; max_capacity } capacity =
     Dynamic_table.set_capacity table capacity;
     Ok ())
 
+let get_indexed_field table index =
+  let static_table_size = Static_table.table_size in
+  let dynamic_table_size = Dynamic_table.table_size table in
+  (* From RFC7541§6.1:
+   *   The index value of 0 is not used. It MUST be treated as a decoding
+   *   error if found in an indexed header field representation. *)
+  if
+    index == 0
+    ||
+    (* From RFC7541§2.3.3:
+     * Indices strictly greater than the sum of the lengths of both
+     * tables MUST be treated as a decoding error. *)
+    index > static_table_size + dynamic_table_size
+  then Error Decoding_error
+  else if index <= static_table_size
+  then
+    (* From RFC7541§2.3.3:
+     *   Indices between 1 and the length of the static table (inclusive) refer
+     *   to elements in the static table (see Section 2.3.1). *)
+    Ok Static_table.table.(index - 1)
+  else
+    (* From RFC7541§2.3.3:
+     *   Indices strictly greater than the length of the static table refer to
+     *   elements in the dynamic table (see Section 2.3.2). The length of the
+     *   static table is subtracted to find the index into the dynamic
+     *   table. *)
+    Ok (Dynamic_table.get table (index - static_table_size - 1))
+
+let decode_headers_bigstring =
+  let exception Fail in
+  fun t ?(off = 0) ?len bs ->
+    let bs_len = Bigstringaf.length bs in
+    let len = match len with Some l -> l | None -> bs_len - off in
+    if off < 0 || len < 0 || off + len > bs_len
+    then invalid_arg "Hpack.Decoder.decode_headers_bigstring: invalid bounds";
+    let limit = off + len in
+    let pos = ref off in
+    let[@inline] read_byte () =
+      let p = !pos in
+      if p >= limit then raise_notrace Fail;
+      pos := p + 1;
+      Char.code (Bigstringaf.unsafe_get bs p)
+    in
+    let[@inline] decode_int prefix n =
+      let max_prefix = (1 lsl n) - 1 in
+      let i = prefix land max_prefix in
+      if i < max_prefix
+      then i
+      else
+        let rec loop i m =
+          if m >= Sys.int_size - 1 then raise_notrace Fail;
+          let b = read_byte () in
+          let v = b land 127 in
+          let shifted = v lsl m in
+          if shifted lsr m <> v || shifted < 0 then raise_notrace Fail;
+          let i = i + shifted in
+          if i < 0 then raise_notrace Fail;
+          if b land 0b1000_0000 <> 0 then loop i (m + 7) else i
+        in
+        loop i 0
+    in
+    let[@inline] decode_string () =
+      let h = read_byte () in
+      let slen = decode_int h 7 in
+      let p = !pos in
+      if slen > limit - p then raise_notrace Fail;
+      pos := p + slen;
+      if h land 0b1000_0000 = 0
+      then Bigstringaf.substring bs ~off:p ~len:slen
+      else
+        match Huffman.decode_bigstring bs ~off:p ~len:slen with
+        | Ok s -> s
+        | Error _ -> raise_notrace Fail
+    in
+    let[@inline] get_indexed table index =
+      match get_indexed_field table index with
+      | Ok pair -> pair
+      | Error _ -> raise_notrace Fail
+    in
+    let[@inline] decode_header_field table prefix prefix_length =
+      let index = decode_int prefix prefix_length in
+      let name =
+        if index = 0 then decode_string () else fst (get_indexed table index)
+      in
+      let value = decode_string () in
+      name, value
+    in
+    let table = t.table in
+    try
+      let rec loop acc saw_first_header =
+        if !pos >= limit
+        then Ok acc
+        else
+          let b = read_byte () in
+          if b land 0b1000_0000 <> 0
+          then
+            let index = decode_int b 7 in
+            let name, value = get_indexed table index in
+            loop ({ name; value; sensitive = false } :: acc) true
+          else if b land 0b1100_0000 = 0b0100_0000
+          then (
+            let name, value = decode_header_field table b 6 in
+            Dynamic_table.add table (name, value);
+            loop ({ name; value; sensitive = false } :: acc) true)
+          else if b land 0b1111_0000 = 0
+          then
+            let name, value = decode_header_field table b 4 in
+            loop ({ name; value; sensitive = false } :: acc) true
+          else if b land 0b1111_0000 = 0b0001_0000
+          then
+            let name, value = decode_header_field table b 4 in
+            loop ({ name; value; sensitive = true } :: acc) true
+          else if b land 0b1110_0000 = 0b0010_0000
+          then
+            if saw_first_header
+            then Error Decoding_error
+            else
+              let capacity = decode_int b 5 in
+              match set_capacity t capacity with
+              | Ok () -> loop acc saw_first_header
+              | Error _ as e -> e
+          else Error Decoding_error
+      in
+      loop [] false
+    with
+    | Fail -> Error Decoding_error
+
 let decode_headers =
   let decoding_error = return (Error Decoding_error) in
   (* From RFC7541§5.1:
@@ -69,34 +196,6 @@ let decode_headers =
         if b land 0b1000_0000 == 0b1000_0000 then loop i (m + 7) else return i
       in
       loop i 0
-  in
-  let get_indexed_field table index =
-    let static_table_size = Static_table.table_size in
-    let dynamic_table_size = Dynamic_table.table_size table in
-    (* From RFC7541§6.1:
-     *   The index value of 0 is not used. It MUST be treated as a decoding
-     *   error if found in an indexed header field representation. *)
-    if
-      index == 0
-      ||
-      (* From RFC7541§2.3.3:
-       * Indices strictly greater than the sum of the lengths of both
-       * tables MUST be treated as a decoding error. *)
-      index > static_table_size + dynamic_table_size
-    then Error Decoding_error
-    else if index <= static_table_size
-    then
-      (* From RFC7541§2.3.3:
-       *   Indices between 1 and the length of the static table (inclusive) refer
-       *   to elements in the static table (see Section 2.3.1). *)
-      Ok Static_table.table.(index - 1)
-    else
-      (* From RFC7541§2.3.3:
-       *   Indices strictly greater than the length of the static table refer to
-       *   elements in the dynamic table (see Section 2.3.2). The length of the
-       *   static table is subtracted to find the index into the dynamic
-       *   table. *)
-      Ok (Dynamic_table.get table (index - static_table_size - 1))
   in
   let decode_header_field =
     let decode_string =

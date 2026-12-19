@@ -90,4 +90,15 @@ module Decoder : sig
   val decode_headers : t -> (header list, error) result Angstrom.t
   (** [decode_headers decoder] creates an Angstrom parser that will decode a
       header block and return a list of the decoded headers *)
+
+  val decode_headers_bigstring :
+     t
+    -> ?off:int
+    -> ?len:int
+    -> Bigstringaf.t
+    -> (header list, error) result
+  (** [decode_headers_bigstring decoder ?off ?len buf] directly decodes a
+      complete HPACK header block from [buf] without going through Angstrom,
+      returning the decoded headers in reverse order (matching
+      {!decode_headers}). *)
 end
