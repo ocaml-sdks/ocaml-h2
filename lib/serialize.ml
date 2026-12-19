@@ -43,60 +43,61 @@ type frame_info =
   }
 
 let write_uint24 t n =
-  let write_octet t o = write_uint8 t (o land 0xff) in
-  write_octet t (n lsr 16);
-  write_octet t (n lsr 8);
-  write_octet t n
+  write_uint8 t ((n lsr 16) land 0xff);
+  BE.write_uint16 t (n land 0xffff)
 
-let write_frame_header t frame_header =
-  let { Frame.payload_length; flags; stream_id; frame_type } = frame_header in
+let write_frame_header_raw t ~payload_length ~frame_type ~flags ~stream_id =
   write_uint24 t payload_length;
-  write_uint8 t (Frame.FrameType.serialize frame_type);
+  write_uint8 t frame_type;
   write_uint8 t flags;
   BE.write_uint32 t stream_id
 
-let write_frame_with_padding t info frame_type length writer =
-  let header, writer =
-    if Bigstringaf.length info.padding = 0
-    then
-      let header =
-        { Frame.payload_length = length
-        ; flags = info.flags
-        ; stream_id = info.stream_id
-        ; frame_type
-        }
-      in
-      header, writer
-    else
-      let pad_length = Bigstringaf.length info.padding in
-      let writer' t =
-        write_uint8 t pad_length;
-        writer t;
-        schedule_bigstring ~off:0 ~len:pad_length t info.padding
-      in
-      let header =
-        { Frame.payload_length = length + pad_length + 1
-        ; flags = Flags.set_padded info.flags
-        ; stream_id = info.stream_id
-        ; frame_type
-        }
-      in
-      header, writer'
-  in
-  write_frame_header t header;
-  writer t
+let write_frame_header t frame_header =
+  let { Frame.payload_length; flags; stream_id; frame_type } = frame_header in
+  write_frame_header_raw
+    t
+    ~payload_length
+    ~frame_type:(Frame.FrameType.serialize frame_type)
+    ~flags
+    ~stream_id
+
+let write_frame_header_with_padding t info ~frame_type ~payload_length =
+  let pad_length = Bigstringaf.length info.padding in
+  if pad_length = 0
+  then
+    write_frame_header_raw
+      t
+      ~payload_length
+      ~frame_type
+      ~flags:info.flags
+      ~stream_id:info.stream_id
+  else (
+    write_frame_header_raw
+      t
+      ~payload_length:(payload_length + pad_length + 1)
+      ~frame_type
+      ~flags:(Flags.set_padded info.flags)
+      ~stream_id:info.stream_id;
+    write_uint8 t pad_length)
+
+let write_frame_padding_suffix t info =
+  let pad_length = Bigstringaf.length info.padding in
+  if pad_length > 0
+  then schedule_bigstring ~off:0 ~len:pad_length t info.padding
 
 let write_data_frame t ?off ?len info body =
-  let writer t = write_string t ?off ?len body in
   let length = match len with Some len -> len | None -> String.length body in
-  write_frame_with_padding t info Data length writer
+  write_frame_header_with_padding t info ~frame_type:0 ~payload_length:length;
+  write_string t ?off ~len:length body;
+  write_frame_padding_suffix t info
 
 let schedule_data_frame t info ?off ?len bstr =
-  let writer t = schedule_bigstring t ?off ?len bstr in
   let length =
     match len with Some len -> len | None -> Bigstringaf.length bstr
   in
-  write_frame_with_padding t info Data length writer
+  write_frame_header_with_padding t info ~frame_type:0 ~payload_length:length;
+  schedule_bigstring t ?off ~len:length bstr;
+  write_frame_padding_suffix t info
 
 let write_priority t { Priority.exclusive; stream_dependency; weight } =
   let stream_dependency_id =
@@ -142,82 +143,70 @@ let bounded_write_iovecs t ~len iovecs =
 let write_headers_frame t info ~priority ?len iovecs =
   let len = match len with Some len -> len | None -> IOVec.lengthv iovecs in
   if priority == Priority.default_priority
-  then
+  then (
     (* See RFC7540§6.3:
      *   Just the Header Block Fragment length if no priority. *)
-    let writer t = bounded_write_iovecs t ~len iovecs in
-    write_frame_with_padding t info Headers len writer
+    write_frame_header_with_padding t info ~frame_type:1 ~payload_length:len;
+    bounded_write_iovecs t ~len iovecs;
+    write_frame_padding_suffix t info)
   else
     (* See RFC7540§6.2:
      *   Exclusive Bit & Stream Dependency (4 octets) + Weight (1 octet) +
      *   Header Block Fragment length. *)
     let payload_length = len + 5 in
     let info' = { info with flags = Flags.set_priority info.flags } in
-    let writer t =
-      write_priority t priority;
-      bounded_write_iovecs t ~len iovecs
-    in
-    write_frame_with_padding t info' Headers payload_length writer
+    write_frame_header_with_padding t info' ~frame_type:1 ~payload_length;
+    write_priority t priority;
+    bounded_write_iovecs t ~len iovecs;
+    write_frame_padding_suffix t info'
 
 let write_priority_frame t info priority =
-  let header =
-    { Frame.flags = info.flags
-    ; stream_id =
-        info.stream_id
-        (* See RFC7540§6.3:
-         *   Stream Dependency (4 octets) + Weight (1 octet). *)
-    ; payload_length = 5
-    ; frame_type = Priority
-    }
-  in
-  write_frame_header t header;
+  (* See RFC7540§6.3:
+   *   Stream Dependency (4 octets) + Weight (1 octet). *)
+  write_frame_header_raw
+    t
+    ~payload_length:5
+    ~frame_type:2
+    ~flags:info.flags
+    ~stream_id:info.stream_id;
   write_priority t priority
 
 let write_rst_stream_frame t info e =
-  let header =
-    { Frame.flags = info.flags
-    ; stream_id =
-        info.stream_id
-        (* From RFC7540§6.4:
-         *   The RST_STREAM frame contains a single unsigned, 32-bit integer
-         *   identifying the error code (Section 7). *)
-    ; payload_length = 4
-    ; frame_type = RSTStream
-    }
-  in
-  write_frame_header t header;
+  (* From RFC7540§6.4:
+   *   The RST_STREAM frame contains a single unsigned, 32-bit integer
+   *   identifying the error code (Section 7). *)
+  write_frame_header_raw
+    t
+    ~payload_length:4
+    ~frame_type:3
+    ~flags:info.flags
+    ~stream_id:info.stream_id;
   BE.write_uint32 t (Error_code.serialize e)
 
 let write_settings_frame t info settings =
-  let header =
-    { Frame.flags = info.flags
-    ; stream_id =
-        info.stream_id
-        (* From RFC7540§6.5.1:
-         *   The payload of a SETTINGS frame consists of zero or more
-         *   parameters, each consisting of an unsigned 16-bit setting
-         *   identifier and an unsigned 32-bit value. *)
-    ; payload_length = List.length settings * 6
-    ; frame_type = Settings
-    }
-  in
-  write_frame_header t header;
+  (* From RFC7540§6.5.1:
+   *   The payload of a SETTINGS frame consists of zero or more
+   *   parameters, each consisting of an unsigned 16-bit setting
+   *   identifier and an unsigned 32-bit value. *)
+  write_frame_header_raw
+    t
+    ~payload_length:(List.length settings * 6)
+    ~frame_type:4
+    ~flags:info.flags
+    ~stream_id:info.stream_id;
   Settings.write_settings_payload t settings
 
 let write_push_promise_frame t info ~promised_id ?len iovecs =
   let len = match len with Some len -> len | None -> IOVec.lengthv iovecs in
-  let payload_length =
-    (* From RFC7540§6.6:
-     *   The PUSH_PROMISE frame includes the unsigned 31-bit identifier of the
-     *   stream the endpoint plans to create along with a set of headers that
-     *   provide additional context for the stream. *)
-    4 + len
-  in
-  let writer t =
-    BE.write_uint32 t promised_id;
-    bounded_write_iovecs t ~len iovecs
-  in
-  write_frame_with_padding t info PushPromise payload_length writer
+  (* From RFC7540§6.6:
+   *   The PUSH_PROMISE frame includes the unsigned 31-bit identifier of the
+   *   stream the endpoint plans to create along with a set of headers that
+   *   provide additional context for the stream. *)
+  let payload_length = 4 + len in
+  write_frame_header_with_padding t info ~frame_type:5 ~payload_length;
+  BE.write_uint32 t promised_id;
+  bounded_write_iovecs t ~len iovecs;
+  write_frame_padding_suffix t info
 
 let default_ping_payload =
   (* From RFC7540§6.7:
@@ -234,73 +223,61 @@ let write_ping_frame t info ?(off = 0) payload =
    *   In addition to the frame header, PING frames MUST contain 8 octets of
    *   opaque data in the payload. *)
   let payload_length = 8 in
-  let header =
-    { Frame.flags = info.flags
-    ; stream_id = info.stream_id
-    ; payload_length
-    ; frame_type = Ping
-    }
-  in
-  write_frame_header t header;
+  write_frame_header_raw
+    t
+    ~payload_length
+    ~frame_type:6
+    ~flags:info.flags
+    ~stream_id:info.stream_id;
   schedule_bigstring ~off ~len:payload_length t payload
 
 let write_go_away_frame t info stream_id error_code debug_data =
   let debug_data_len = Bigstringaf.length debug_data in
-  let header =
-    { Frame.flags = info.flags
-    ; stream_id =
-        info.stream_id
-        (* See RFC7540§6.8:
-         *   Last-Stream-ID (4 octets) + Error Code (4 octets) + Additional
-         *   Debug Data (opaque) *)
-    ; payload_length = 8 + debug_data_len
-    ; frame_type = GoAway
-    }
-  in
-  write_frame_header t header;
+  (* See RFC7540§6.8:
+   *   Last-Stream-ID (4 octets) + Error Code (4 octets) + Additional
+   *   Debug Data (opaque) *)
+  write_frame_header_raw
+    t
+    ~payload_length:(8 + debug_data_len)
+    ~frame_type:7
+    ~flags:info.flags
+    ~stream_id:info.stream_id;
   BE.write_uint32 t stream_id;
   BE.write_uint32 t (Error_code.serialize error_code);
   schedule_bigstring t ~off:0 ~len:debug_data_len debug_data
 
 let write_window_update_frame t info window_size =
-  let header =
-    { Frame.flags = info.flags
-    ; stream_id =
-        info.stream_id
-        (* From RFC7540§6.9:
-         *   The payload of a WINDOW_UPDATE frame is one reserved bit plus an
-         *   unsigned 31-bit integer indicating the number of octets that the
-         *   sender can transmit in addition to the existing flow-control
-         *   window. *)
-    ; payload_length = 4
-    ; frame_type = WindowUpdate
-    }
-  in
-  write_frame_header t header;
+  (* From RFC7540§6.9:
+   *   The payload of a WINDOW_UPDATE frame is one reserved bit plus an
+   *   unsigned 31-bit integer indicating the number of octets that the
+   *   sender can transmit in addition to the existing flow-control
+   *   window. *)
+  write_frame_header_raw
+    t
+    ~payload_length:4
+    ~frame_type:8
+    ~flags:info.flags
+    ~stream_id:info.stream_id;
   BE.write_uint32 t window_size
 
 let write_continuation_frame t info ?len iovecs =
   let len = match len with Some len -> len | None -> IOVec.lengthv iovecs in
-  let header =
-    { Frame.flags = info.flags
-    ; stream_id = info.stream_id
-    ; payload_length = len
-    ; frame_type = Continuation
-    }
-  in
-  write_frame_header t header;
+  write_frame_header_raw
+    t
+    ~payload_length:len
+    ~frame_type:9
+    ~flags:info.flags
+    ~stream_id:info.stream_id;
   bounded_write_iovecs t ~len iovecs
 
 let write_unknown_frame t ~code info payload =
   let payload_length = Bigstringaf.length payload in
-  let header =
-    { Frame.flags = info.flags
-    ; stream_id = info.stream_id
-    ; payload_length
-    ; frame_type = Unknown code
-    }
-  in
-  write_frame_header t header;
+  write_frame_header_raw
+    t
+    ~payload_length
+    ~frame_type:code
+    ~flags:info.flags
+    ~stream_id:info.stream_id;
   schedule_bigstring t ~off:0 ~len:payload_length payload
 
 let write_connection_preface t =
@@ -362,51 +339,62 @@ module Writer = struct
      *   which MAY be empty. *)
     write_settings_frame t.encoder frame_info settings_list
 
-  let chunk_data_frames ?(off = 0) ~f frame_info total_length =
-    let { max_frame_payload; _ } = frame_info in
-    if max_frame_payload < total_length
-    then
-      let rec loop ~off remaining =
-        if max_frame_payload < remaining
-        then (
-          (* Note: If we're splitting data into several frames, only the last
-           * one should contain the END_STREAM flag, so unset it here if it's
-           * set. *)
-          let frame_info =
-            { frame_info with flags = Flags.clear_end_stream frame_info.flags }
-          in
-          f ~off ~len:max_frame_payload frame_info;
-          loop ~off:(off + max_frame_payload) (remaining - max_frame_payload))
-        else f ~off ~len:remaining frame_info
-      in
-      loop ~off total_length
-    else f ~off ~len:total_length frame_info
-
-  let write_data t frame_info ?off ?len str =
+  let write_data t frame_info ?(off = 0) ?len str =
     if not (is_closed t.encoder)
     then
       let total_length =
         match len with Some len -> len | None -> String.length str
       in
-      chunk_data_frames
-        frame_info
-        ?off
-        total_length
-        ~f:(fun ~off ~len frame_info ->
-          write_data_frame t.encoder frame_info ~off ~len str)
+      let { max_frame_payload; _ } = frame_info in
+      if max_frame_payload < total_length
+      then
+        (* Note: If we're splitting data into several frames, only the last
+         * one should contain the END_STREAM flag, so unset it here if it's
+         * set. *)
+        let non_final_info =
+          { frame_info with flags = Flags.clear_end_stream frame_info.flags }
+        in
+        let rec loop ~off remaining =
+          if max_frame_payload < remaining
+          then (
+            write_data_frame
+              t.encoder
+              non_final_info
+              ~off
+              ~len:max_frame_payload
+              str;
+            loop ~off:(off + max_frame_payload) (remaining - max_frame_payload))
+          else write_data_frame t.encoder frame_info ~off ~len:remaining str
+        in
+        loop ~off total_length
+      else write_data_frame t.encoder frame_info ~off ~len:total_length str
 
-  let schedule_data t frame_info ?off ?len bstr =
+  let schedule_data t frame_info ?(off = 0) ?len bstr =
     if not (is_closed t.encoder)
     then
       let total_length =
         match len with Some len -> len | None -> Bigstringaf.length bstr
       in
-      chunk_data_frames
-        frame_info
-        ?off
-        total_length
-        ~f:(fun ~off ~len frame_info ->
-          schedule_data_frame t.encoder frame_info ~off ~len bstr)
+      let { max_frame_payload; _ } = frame_info in
+      if max_frame_payload < total_length
+      then
+        let non_final_info =
+          { frame_info with flags = Flags.clear_end_stream frame_info.flags }
+        in
+        let rec loop ~off remaining =
+          if max_frame_payload < remaining
+          then (
+            schedule_data_frame
+              t.encoder
+              non_final_info
+              ~off
+              ~len:max_frame_payload
+              bstr;
+            loop ~off:(off + max_frame_payload) (remaining - max_frame_payload))
+          else schedule_data_frame t.encoder frame_info ~off ~len:remaining bstr
+        in
+        loop ~off total_length
+      else schedule_data_frame t.encoder frame_info ~off ~len:total_length bstr
 
   (* Chunk header block fragments into HEADERS|PUSH_PROMISE + CONTINUATION
    * frames. *)
@@ -589,29 +577,39 @@ module Writer = struct
     if not (is_closed t.encoder)
     then
       let { max_frame_payload; _ } = frame_info in
-      let rec loop iovecs remaining =
-        if remaining > 0
+      if len <= max_frame_payload
+      then (
+        if len > 0
         then (
-          let chunk_len =
-            if max_frame_payload < remaining
-            then max_frame_payload
-            else remaining
-          in
-          let frame_info =
-            if chunk_len < remaining
-            then
-              (* If we're splitting data into several frames, only the last
-               * one should contain the END_STREAM flag. *)
-              { frame_info with
-                flags = Flags.clear_end_stream frame_info.flags
-              }
-            else frame_info
-          in
-          write_frame_with_padding t.encoder frame_info Data chunk_len (fun t ->
-            bounded_schedule_iovecs t ~len:chunk_len iovecs);
-          loop (IOVec.shiftv iovecs chunk_len) (remaining - chunk_len))
-      in
-      loop iovecs len
+          write_frame_header_with_padding
+            t.encoder
+            frame_info
+            ~frame_type:0
+            ~payload_length:len;
+          bounded_schedule_iovecs t.encoder ~len iovecs;
+          write_frame_padding_suffix t.encoder frame_info))
+      else
+        let non_final_info =
+          { frame_info with flags = Flags.clear_end_stream frame_info.flags }
+        in
+        let rec loop iovecs remaining =
+          if remaining > 0
+          then (
+            let chunk_len, info =
+              if max_frame_payload < remaining
+              then max_frame_payload, non_final_info
+              else remaining, frame_info
+            in
+            write_frame_header_with_padding
+              t.encoder
+              info
+              ~frame_type:0
+              ~payload_length:chunk_len;
+            bounded_schedule_iovecs t.encoder ~len:chunk_len iovecs;
+            write_frame_padding_suffix t.encoder info;
+            loop (IOVec.shiftv iovecs chunk_len) (remaining - chunk_len))
+        in
+        loop iovecs len
 
   let write_priority t frame_info priority =
     if not (is_closed t.encoder)
