@@ -97,10 +97,9 @@ let shutdown_reader t = Reader.force_close t.reader
 
 let flush_request_body t =
   let max_frame = t.settings.max_frame_size + 9 in
-  let free = Writer.free_bytes_in_buffer t.writer in
-  if free >= max_frame || not (Writer.has_pending_output t.writer)
+  let budget = Writer.data_budget t.writer ~max_frame in
+  if budget > 0
   then
-    let budget = max 1 (min 0x10000 (free - max_frame)) in
     Scheduler.flush
       ~budget
       t.streams
@@ -1753,7 +1752,7 @@ let create ?(config = Config.default) ?push_handler ~error_handler () =
             ~max_frame_size:settings.max_frame_size
             connection_preface_handler
             frame_handler
-      ; writer = Writer.create (max 0x18000 (settings.max_frame_size + 9))
+      ; writer = Writer.create (max 0x4000 (settings.max_frame_size + 9))
       ; streams =
           Scheduler.make_root ()
           (* From RFC7540§4.3:

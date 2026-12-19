@@ -1372,7 +1372,7 @@ let create_generic ~h2c ~config ~error_handler request_handler =
   (* Size the writer buffer above Scheduler.write_budget (64 KiB) plus frame
    * headers and queued control/HEADERS frames so flushing DATA frames does not
    * overflow Faraday's buffer and allocate fresh Bigstrings. *)
-  let writer = Writer.create (max 0x18000 (settings.max_frame_size + 9)) in
+  let writer = Writer.create (max 0x4000 (settings.max_frame_size + 9)) in
   let rec connection_preface_handler recv_frame settings_list =
     let t = Lazy.force t in
     (* If this connection is `h2c` (HTTP/2 over TCP), we have already written
@@ -1635,14 +1635,13 @@ let yield_reader _t k = k ()
 
 let next_write_operation t =
   let max_frame = t.settings.max_frame_size + 9 in
-  let free = Writer.free_bytes_in_buffer t.writer in
-  (if free >= max_frame || not (Writer.has_pending_output t.writer)
-   then
-     let budget = max 1 (min 0x10000 (free - max_frame)) in
-     Scheduler.flush
-       ~budget
-       t.streams
-       (t.max_client_stream_id, t.max_pushed_stream_id));
+  let budget = Writer.data_budget t.writer ~max_frame in
+  if budget > 0
+  then
+    Scheduler.flush
+      ~budget
+      t.streams
+      (t.max_client_stream_id, t.max_pushed_stream_id);
   Writer.next t.writer
 
 let report_write_result t result = Writer.report_result t.writer result

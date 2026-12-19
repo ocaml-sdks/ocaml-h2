@@ -305,6 +305,10 @@ module Writer = struct
       (* TODO(perf): Replace this single scratch encoder + copy-out strategy with
        * a pooled set of header encoders tracked by in-flight bytes, so HEADERS
        * payloads can stay zero-copy without buffer-aliasing risks. *)
+    ; mutable data_buf : Bigstringaf.t
+    ; mutable data_pos : int
+    ; mutable data_busy : bool
+    ; mutable data_free_cb : Faraday.Flushed_reason.t -> unit
     ; mutable drained_bytes : int
       (* The number of bytes that were not written due to the output stream
        * being closed before all buffered output could be written. Useful
@@ -312,16 +316,29 @@ module Writer = struct
     ; mutable wakeup : Optional_thunk.t
     }
 
+  let data_buf_size = 0x14000
+
   let create buffer_size =
     let buffer = Bigstringaf.create buffer_size in
     let encoder = Faraday.of_bigstring buffer in
     let headers_encoder = Faraday.create 0x1000 in
-    { buffer
-    ; encoder
-    ; headers_encoder
-    ; drained_bytes = 0
-    ; wakeup = Optional_thunk.none
-    }
+    let t =
+      { buffer
+      ; encoder
+      ; headers_encoder
+      ; data_buf = Bigstringaf.empty
+      ; data_pos = 0
+      ; data_busy = false
+      ; data_free_cb = (fun _ -> ())
+      ; drained_bytes = 0
+      ; wakeup = Optional_thunk.none
+      }
+    in
+    t.data_free_cb <-
+      (fun _ ->
+        t.data_busy <- false;
+        t.data_pos <- 0);
+    t
 
   let faraday t = t.encoder
 
@@ -341,6 +358,40 @@ module Writer = struct
      *   which MAY be empty. *)
     write_settings_frame t.encoder frame_info settings_list
 
+  let write_data_frame_buffered t info ~off ~len str =
+    let frame_len = 9 + len in
+    if
+      (not t.data_busy)
+      && len > 0
+      && Bigstringaf.length info.padding = 0
+      && frame_len <= data_buf_size
+    then (
+      if Bigstringaf.length t.data_buf = 0
+      then t.data_buf <- Bigstringaf.create data_buf_size;
+      if frame_len <= Bigstringaf.length t.data_buf - t.data_pos
+      then (
+        let b = t.data_buf in
+        let pos = t.data_pos in
+        Bigstringaf.unsafe_set b pos (Char.unsafe_chr ((len lsr 16) land 0xff));
+        Bigstringaf.unsafe_set
+          b
+          (pos + 1)
+          (Char.unsafe_chr ((len lsr 8) land 0xff));
+        Bigstringaf.unsafe_set b (pos + 2) (Char.unsafe_chr (len land 0xff));
+        Bigstringaf.unsafe_set b (pos + 3) '\000';
+        Bigstringaf.unsafe_set b (pos + 4) (Char.unsafe_chr info.flags);
+        Bigstringaf.unsafe_set_int32_be b (pos + 5) info.stream_id;
+        Bigstringaf.unsafe_blit_from_string
+          str
+          ~src_off:off
+          b
+          ~dst_off:(pos + 9)
+          ~len;
+        t.data_pos <- pos + frame_len;
+        schedule_bigstring t.encoder ~off:pos ~len:frame_len b)
+      else write_data_frame t.encoder info ~off ~len str)
+    else write_data_frame t.encoder info ~off ~len str
+
   let write_data t frame_info ?(off = 0) ?len str =
     if not (is_closed t.encoder)
     then
@@ -359,17 +410,17 @@ module Writer = struct
         let rec loop ~off remaining =
           if max_frame_payload < remaining
           then (
-            write_data_frame
-              t.encoder
+            write_data_frame_buffered
+              t
               non_final_info
               ~off
               ~len:max_frame_payload
               str;
             loop ~off:(off + max_frame_payload) (remaining - max_frame_payload))
-          else write_data_frame t.encoder frame_info ~off ~len:remaining str
+          else write_data_frame_buffered t frame_info ~off ~len:remaining str
         in
         loop ~off total_length
-      else write_data_frame t.encoder frame_info ~off ~len:total_length str
+      else write_data_frame_buffered t frame_info ~off ~len:total_length str
 
   let schedule_data t frame_info ?(off = 0) ?len bstr =
     if not (is_closed t.encoder)
@@ -669,12 +720,30 @@ module Writer = struct
   let free_bytes_in_buffer t = Faraday.free_bytes_in_buffer t.encoder
   let has_pending_output t = Faraday.has_pending_output t.encoder
 
+  let data_budget t ~max_frame =
+    if t.data_busy && Faraday.has_pending_output t.encoder
+    then 0
+    else
+      let cap =
+        if Bigstringaf.length t.data_buf = 0
+        then data_buf_size
+        else Bigstringaf.length t.data_buf
+      in
+      let free = cap - t.data_pos in
+      if free < max_frame && Faraday.has_pending_output t.encoder
+      then 0
+      else max 1 (min 0x10000 (free - max_frame))
+
   let report_result t result =
     match result with
     | `Closed -> close_and_drain t
     | `Ok len -> shift t.encoder len
 
   let next t =
+    if t.data_pos > 0 && not t.data_busy
+    then (
+      t.data_busy <- true;
+      Faraday.flush_with_reason t.encoder t.data_free_cb);
     match Faraday.operation t.encoder with
     | `Close -> `Close (drained_bytes t)
     | `Yield -> `Yield
