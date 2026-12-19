@@ -362,7 +362,7 @@ module Make (Streamd : StreamDescriptor) = struct
   let allowed_to_receive (Connection root) (Stream stream) size =
     size <= root.inflow && size <= stream.inflow
 
-  let write (Connection root as t) stream_node =
+  let write (Connection root as t) ~max_bytes stream_node =
     let (Stream ({ descriptor; _ } as stream)) = stream_node in
     (* From RFC7540§6.9.1:
      *   Two flow-control windows are applicable: the stream flow-control
@@ -378,11 +378,11 @@ module Make (Streamd : StreamDescriptor) = struct
            set) waiting to be sent. *)
         0l
     in
-    let written =
-      Streamd.flush_write_body
-        ~max_bytes:(Int32.to_int allowed_bytes)
-        descriptor
+    let max_bytes =
+      let allowed = Int32.to_int allowed_bytes in
+      if allowed > max_bytes then max_bytes else allowed
     in
+    let written = Streamd.flush_write_body ~max_bytes descriptor in
     let written32 = Int32.of_int written in
     (* From RFC7540§6.9.1:
      *   After sending a flow-controlled frame, the sender reduces the space
@@ -450,7 +450,7 @@ module Make (Streamd : StreamDescriptor) = struct
    * 12
    * 13 schedule(0)
    *)
-  let flush t max_seen_ids =
+  let flush ?(budget = 0x10000) t max_seen_ids =
     let rec schedule : type a. a node -> int * bool = function
       | Connection _ as p_node ->
         (* The root can never send data. *)
@@ -463,7 +463,7 @@ module Make (Streamd : StreamDescriptor) = struct
              * a flow-controlled stream would be considered inactive (because it
              * can't make progress at the moment) and removed from the priority
              * tree altogether. *)
-            write t p_node
+            write t ~max_bytes:budget p_node
           else 0
         in
         if written > 0
