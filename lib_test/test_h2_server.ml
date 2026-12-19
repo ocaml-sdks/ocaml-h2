@@ -3016,6 +3016,81 @@ module Server_connection_tests = struct
       expected
       (run ~poll_between:true)
 
+  let test_padded_priority_headers_overflow () =
+    (* HEADERS with PADDED (pad_length=6) + PRIORITY (5B) in 10B payload:
+     * 1 + 5 + 6 = 12 > 10 -> ConnectionError ProtocolError (not negative take). *)
+    let t = create_and_handle_preface ~error_handler (fun _ -> ()) in
+    let raw =
+      "\x00\x00\x0a\x01\x2c\x00\x00\x00\x01\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    in
+    let n = read t (bs_of_string raw) ~off:0 ~len:(String.length raw) in
+    Alcotest.(check int) "read padded+priority HEADERS" (String.length raw) n;
+    Alcotest.(check read_operation)
+      "connection error closes reader"
+      `Close
+      (next_read_operation t);
+    match next_write_operation t with
+    | `Write iovecs ->
+      let frames = parse_frames (Write_operation.iovecs_to_string iovecs) in
+      let has_goaway =
+        List.exists
+          (fun Frame.{ frame_payload; _ } ->
+             match frame_payload with
+             | Frame.GoAway (_, Error_code.ProtocolError, _) -> true
+             | _ -> false)
+          frames
+      in
+      Alcotest.(check bool) "emits GOAWAY(PROTOCOL_ERROR)" true has_goaway;
+      report_write_result t (`Ok (IOVec.lengthv iovecs))
+    | _ -> Alcotest.fail "expected GOAWAY frame"
+
+  let test_truncated_padded_priority_headers_eof () =
+    (* Truncated HEADERS frame (declared len 10, 8 bytes before EOF) with
+     * PADDED (pad_length=6) + PRIORITY must close cleanly after read_eof
+     * whether fed all at once or 1 byte at a time. *)
+    let check_mode one_by_one =
+      let t = create_and_handle_preface ~error_handler (fun _ -> ()) in
+      let raw = "\x00\x00\x0a\x01\xff\xff\x01\x82\x04\x06/empRy\x86" in
+      if one_by_one
+      then (
+        let pending = ref "" in
+        String.iter
+          (fun ch ->
+             pending := !pending ^ String.make 1 ch;
+             let s = !pending in
+             let c = read t (bs_of_string s) ~off:0 ~len:(String.length s) in
+             pending := String.sub s c (String.length s - c))
+          raw;
+        ignore
+          (read_eof
+             t
+             (bs_of_string !pending)
+             ~off:0
+             ~len:(String.length !pending)))
+      else (
+        let c = read t (bs_of_string raw) ~off:0 ~len:(String.length raw) in
+        let rem = String.sub raw c (String.length raw - c) in
+        ignore (read_eof t (bs_of_string rem) ~off:0 ~len:(String.length rem)));
+      Alcotest.(check read_operation)
+        "reader closes after EOF (never reads after EOF)"
+        `Close
+        (next_read_operation t)
+    in
+    check_mode false;
+    check_mode true
+
+  let test_padded_zero_length_frame () =
+    (* DATA frame with PADDED flag and payload_length = 0 -> ConnectionError
+     * FrameSizeError without reading past payload. *)
+    let t = create_and_handle_preface ~error_handler (fun _ -> ()) in
+    let raw = "\x00\x00\x00\x00\x08\x00\x00\x00\x01" in
+    let n = read t (bs_of_string raw) ~off:0 ~len:(String.length raw) in
+    Alcotest.(check int) "read 0-length padded DATA" (String.length raw) n;
+    Alcotest.(check read_operation)
+      "connection error closes reader"
+      `Close
+      (next_read_operation t)
+
   let suite =
     [ "initial reader state", `Quick, test_initial_reader_state
     ; "shutdown reader closed", `Quick, test_reader_is_closed_after_eof
@@ -3171,6 +3246,15 @@ module Server_connection_tests = struct
     ; ( "stream error on idle PRIORITY stream does not flip state on TTL"
       , `Quick
       , test_stream_error_on_idle_priority_stream )
+    ; ( "padded + priority HEADERS overflow is connection error"
+      , `Quick
+      , test_padded_priority_headers_overflow )
+    ; ( "truncated padded + priority HEADERS closes cleanly at EOF"
+      , `Quick
+      , test_truncated_padded_priority_headers_eof )
+    ; ( "padded frame with zero payload length is connection error"
+      , `Quick
+      , test_padded_zero_length_frame )
     ]
 end
 

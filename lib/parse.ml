@@ -121,30 +121,37 @@ let read_frame_header bs off =
 let parse_padded_payload { Frame.payload_length; flags; _ } parser =
   if Flags.test_padded flags
   then
-    any_uint8 >>= fun pad_length ->
-    (* From RFC7540§6.1:
-     *   Pad Length: An 8-bit field containing the length of the frame
-     *   padding in units of octets.
-     *
-     *   Data: Application data. The amount of data is the remainder of the
-     *   frame payload after subtracting the length of the other fields that
-     *   are present.
-     *
-     *   Padding: Padding octets that contain no application semantic
-     *   value. *)
-    if pad_length >= payload_length
+    if payload_length = 0
     then
-      (* From RFC7540§6.1:
-       *   If the length of the padding is the length of the frame payload or
-       *   greater, the recipient MUST treat this as a connection error
-       *   (Section 5.4.1) of type PROTOCOL_ERROR. *)
-      advance (payload_length - 1) >>| fun () ->
-      connection_error ProtocolError "Padding size exceeds payload size"
+      return
+        (connection_error
+           FrameSizeError
+           "Padded frame must be at least 1 octet")
     else
-      (* Subtract the octet that contains the length of padding, and the
-       * padding octets. *)
-      let relevant_length = payload_length - 1 - pad_length in
-      parser relevant_length <* advance pad_length
+      any_uint8 >>= fun pad_length ->
+      (* From RFC7540§6.1:
+       *   Pad Length: An 8-bit field containing the length of the frame
+       *   padding in units of octets.
+       *
+       *   Data: Application data. The amount of data is the remainder of the
+       *   frame payload after subtracting the length of the other fields that
+       *   are present.
+       *
+       *   Padding: Padding octets that contain no application semantic
+       *   value. *)
+      if pad_length >= payload_length
+      then
+        (* From RFC7540§6.1:
+         *   If the length of the padding is the length of the frame payload or
+         *   greater, the recipient MUST treat this as a connection error
+         *   (Section 5.4.1) of type PROTOCOL_ERROR. *)
+        advance (payload_length - 1) >>| fun () ->
+        connection_error ProtocolError "Padding size exceeds payload size"
+      else
+        (* Subtract the octet that contains the length of padding, and the
+         * padding octets. *)
+        let relevant_length = payload_length - 1 - pad_length in
+        parser relevant_length <* advance pad_length
   else parser payload_length
 
 let parse_data_frame ({ Frame.stream_id; payload_length; _ } as frame_header) =
@@ -207,12 +214,25 @@ let parse_headers_frame frame_header =
     let parse_headers length =
       if Flags.test_priority flags
       then
-        lift2
-          (fun priority headers -> Ok (Frame.Headers (priority, headers)))
-          parse_priority
-          (* See RFC7540§6.3:
-           *   Stream Dependency (4 octets) + Weight (1 octet). *)
-          (take_bigstring (length - 5))
+        if length < 5
+        then
+          let err =
+            if Flags.test_padded flags
+            then
+              connection_error ProtocolError "Padding size exceeds payload size"
+            else
+              connection_error
+                FrameSizeError
+                "HEADERS with PRIORITY must be at least 5 octets"
+          in
+          advance length >>| fun () -> err
+        else
+          lift2
+            (fun priority headers -> Ok (Frame.Headers (priority, headers)))
+            parse_priority
+            (* See RFC7540§6.3:
+             *   Stream Dependency (4 octets) + Weight (1 octet). *)
+            (take_bigstring (length - 5))
       else
         lift
           (fun headers_block ->
@@ -296,7 +316,7 @@ let parse_settings_frame { Frame.payload_length; stream_id; flags; _ } =
     Ok (Frame.Settings xs)
 
 let parse_push_promise_frame frame_header =
-  let { Frame.payload_length; stream_id; _ } = frame_header in
+  let { Frame.payload_length; stream_id; flags; _ } = frame_header in
   if Stream_identifier.is_connection stream_id
   then
     (* From RFC7540§6.6:
@@ -308,39 +328,52 @@ let parse_push_promise_frame frame_header =
     connection_error ProtocolError "PUSH must be associated with a stream"
   else
     let parse_push_promise length =
-      lift2
-        (fun promised_stream_id fragment ->
-           if Stream_identifier.is_connection promised_stream_id
-           then
-             (* From RFC7540§6.6:
-              *   A receiver MUST treat the receipt of a PUSH_PROMISE that
-              *   promises an illegal stream identifier (Section 5.1.1) as a
-              *   connection error (Section 5.4.1) of type PROTOCOL_ERROR. *)
-             connection_error
-               ProtocolError
-               "PUSH must not promise stream id 0x0"
-           else if Stream_identifier.is_request promised_stream_id
-           then
-             (* From RFC7540§6.6:
-              *   A receiver MUST treat the receipt of a PUSH_PROMISE that
-              *   promises an illegal stream identifier (Section 5.1.1) as a
-              *   connection error (Section 5.4.1) of type PROTOCOL_ERROR.
-              *
-              * Note: An odd-numbered stream is an invalid stream identifier for
-              * the server, and only the server can send PUSH_PROMISE frames:
-              *
-              * From RFC7540§8.2.1:
-              *   PUSH_PROMISE frames MUST NOT be sent by the client. *)
-             connection_error
-               ProtocolError
-               "PUSH must be associated with an even-numbered stream id"
-           else Ok Frame.(PushPromise (promised_stream_id, fragment)))
-        stream_identifier
-        (* From RFC7540§6.6:
-         *   The PUSH_PROMISE frame includes the unsigned 31-bit identifier of
-         *   the stream the endpoint plans to create along with a set of
-         *   headers that provide additional context for the stream. *)
-        (take_bigstring (length - 4))
+      if length < 4
+      then
+        let err =
+          if Flags.test_padded flags
+          then
+            connection_error ProtocolError "Padding size exceeds payload size"
+          else
+            connection_error
+              FrameSizeError
+              "PUSH_PROMISE must be at least 4 octets"
+        in
+        advance length >>| fun () -> err
+      else
+        lift2
+          (fun promised_stream_id fragment ->
+             if Stream_identifier.is_connection promised_stream_id
+             then
+               (* From RFC7540§6.6:
+                *   A receiver MUST treat the receipt of a PUSH_PROMISE that
+                *   promises an illegal stream identifier (Section 5.1.1) as a
+                *   connection error (Section 5.4.1) of type PROTOCOL_ERROR. *)
+               connection_error
+                 ProtocolError
+                 "PUSH must not promise stream id 0x0"
+             else if Stream_identifier.is_request promised_stream_id
+             then
+               (* From RFC7540§6.6:
+                *   A receiver MUST treat the receipt of a PUSH_PROMISE that
+                *   promises an illegal stream identifier (Section 5.1.1) as a
+                *   connection error (Section 5.4.1) of type PROTOCOL_ERROR.
+                *
+                * Note: An odd-numbered stream is an invalid stream identifier for
+                * the server, and only the server can send PUSH_PROMISE frames:
+                *
+                * From RFC7540§8.2.1:
+                *   PUSH_PROMISE frames MUST NOT be sent by the client. *)
+               connection_error
+                 ProtocolError
+                 "PUSH must be associated with an even-numbered stream id"
+             else Ok Frame.(PushPromise (promised_stream_id, fragment)))
+          stream_identifier
+          (* From RFC7540§6.6:
+           *   The PUSH_PROMISE frame includes the unsigned 31-bit identifier of
+           *   the stream the endpoint plans to create along with a set of
+           *   headers that provide additional context for the stream. *)
+          (take_bigstring (length - 4))
     in
     parse_padded_payload frame_header parse_push_promise
 
@@ -482,6 +515,20 @@ let parse_frame parse_context =
   if frame_too_large parse_context frame_header
   then commit *> fail "frame size"
   else lift (frame_of_payload frame_header) (parse_frame_payload frame_header)
+
+let can_read_frame_payload
+      { Frame.frame_type; flags; stream_id; payload_length }
+  =
+  match frame_type with
+  | Frame.FrameType.Data ->
+    (not (Stream_identifier.is_connection stream_id))
+    && not (Flags.test_padded flags)
+  | Headers ->
+    (not (Stream_identifier.is_connection stream_id))
+    && (not (Flags.test_padded flags))
+    && not (Flags.test_priority flags)
+  | WindowUpdate -> payload_length = 4
+  | _ -> false
 
 (* The frames that a connection carries the most of, read without Angstrom
  * when their payload is all in [bs] from [off]; [None] for the others, which
@@ -737,10 +784,7 @@ module Reader = struct
           payload_length > body_len
           && more = AU.Incomplete
           && Bigstringaf.length bs >= frame_header_length + payload_length
-          &&
-          match frame_header.frame_type with
-          | Frame.FrameType.Data | Headers | WindowUpdate -> true
-          | _ -> false
+          && can_read_frame_payload frame_header
         then (
           (* Leave the incomplete frame header and partial payload in the
            * caller's buffer so the next read delivers the whole frame
