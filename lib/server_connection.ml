@@ -168,8 +168,12 @@ let report_error t = function
       wakeup_writer t)
   | StreamError (stream_id, error) ->
     (match Scheduler.find t.streams stream_id with
-    | Some reqd when not (Stream.is_idle reqd) -> Stream.reset_stream reqd error
-    | Some _ | None ->
+    | Some { state = Closed _; _ } ->
+      (* The stream is closed, but still tracked: handle as if no longer
+       * tracked, so the outcome does not depend on how many reads ago it was
+       * closed. *)
+      ()
+    | Some { state = Idle; _ } | None ->
       if not (was_closed_or_implicitly_closed t stream_id)
       then
         (* Possible if the stream is in the Idle state (e.g. a PRIORITY frame
@@ -178,7 +182,8 @@ let report_error t = function
          * Closed entry with id > max_client_stream_id whose state would flip
          * back to Idle once TTL expires. *)
         let frame_info = Writer.make_frame_info stream_id in
-        Writer.write_rst_stream t.writer frame_info error);
+        Writer.write_rst_stream t.writer frame_info error
+    | Some reqd -> Stream.reset_stream reqd error);
     wakeup_writer t
 
 let report_connection_error t ?(reason = "") error =
@@ -882,7 +887,7 @@ let process_data_frame
          *   (Section 5.4.1) of type PROTOCOL_ERROR. *)
         report_connection_error t Error_code.ProtocolError
       (* This is technically in the half-closed (local) state *)
-      | Closed { reason = ResetByUs NoError; _ } ->
+      | Closed { reason = ResetByUs _; _ } ->
         (* From RFC7540§6.9:
          *   A receiver that receives a flow-controlled frame MUST always
          *   account for its contribution against the connection flow-control
@@ -890,6 +895,11 @@ let process_data_frame
          *   (Section 5.4.1). This is necessary even if the frame is in
          *   error. *)
         send_window_update t t.streams payload_len32
+      | Closed _ ->
+        send_window_update t t.streams payload_len32;
+        let frame_info = Writer.make_frame_info stream_id in
+        Writer.write_rst_stream t.writer frame_info Error_code.StreamClosed;
+        wakeup_writer t
       (* From RFC7540§6.4:
        *   [...] after sending the RST_STREAM, the sending endpoint MUST be
        *   prepared to receive and process additional frames sent on the
@@ -915,6 +925,11 @@ let process_data_frame
          *   a stream in this state MUST be treated as a connection error
          *   (Section 5.4.1) of type PROTOCOL_ERROR. *)
         report_connection_error t Error_code.ProtocolError
+      else (
+        send_window_update t t.streams payload_len32;
+        let frame_info = Writer.make_frame_info stream_id in
+        Writer.write_rst_stream t.writer frame_info Error_code.StreamClosed;
+        wakeup_writer t)
 
 let process_priority_frame t { Frame.frame_header; _ } priority =
   let { Frame.stream_id; _ } = frame_header in
