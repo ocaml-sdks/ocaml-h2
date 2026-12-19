@@ -1305,7 +1305,7 @@ let create ?(config = Config.default) ?push_handler ~error_handler () =
      send_window_update t t.streams diff);
   t
 
-let create_and_add_stream t ~error_handler =
+let create_and_add_stream_node t ~error_handler =
   let max_frame_size = t.settings.max_frame_size in
   t.current_stream_id <- Int32.add t.current_stream_id 2l;
   let stream_id = t.current_stream_id in
@@ -1318,7 +1318,7 @@ let create_and_add_stream t ~error_handler =
       (on_close_stream t stream_id)
   in
   (* TODO: custom priority *)
-  let _stream : Scheduler.nonroot Scheduler.node =
+  let stream_node : Scheduler.nonroot Scheduler.node =
     Scheduler.add
       t.streams
       ~priority:Priority.default_priority
@@ -1326,7 +1326,10 @@ let create_and_add_stream t ~error_handler =
       ~initial_recv_window_size:t.config.initial_window_size
       respd
   in
-  respd
+  respd, stream_node
+
+let create_and_add_stream t ~error_handler =
+  fst (create_and_add_stream_node t ~error_handler)
 
 (* Meant to be called after receiving an HTTP/1.1 `101 Switching_protocols`
  * response upgrading to HTTP/2. *)
@@ -1433,6 +1436,93 @@ let request
   Writer.wakeup t.writer;
   request_body
 
+let request_with_string
+      t
+      ?(flush_headers_immediately = true)
+      ?(trailers_handler = ignore)
+      req
+      body
+      ~error_handler
+      ~response_handler
+  =
+  let len = String.length body in
+  if len = 0
+  then
+    request
+      t
+      ~flush_headers_immediately
+      ~end_stream:true
+      ~trailers_handler
+      req
+      ~error_handler
+      ~response_handler
+  else if len <= t.settings.max_frame_size
+  then (
+    let respd, stream_node = create_and_add_stream_node t ~error_handler in
+    let headers_info =
+      Writer.make_frame_info
+        ~max_frame_size:t.settings.max_frame_size
+        ~flags:Flags.default_flags
+        respd.id
+    in
+    if Scheduler.try_consume_send_window t.streams stream_node len
+    then (
+      let request_body = Body.Writer.create_empty ~writer:t.writer in
+      Writer.write_request_headers
+        t.writer
+        t.hpack_encoder
+        ~priority:Priority.default_priority
+        headers_info
+        req;
+      let data_info =
+        Writer.make_frame_info
+          ~max_frame_size:t.settings.max_frame_size
+          ~flags:Flags.(set_end_stream default_flags)
+          respd.id
+      in
+      Writer.write_data t.writer data_info body;
+      let active_request =
+        { Respd.request = req; request_body; response_handler; trailers_handler }
+      in
+      respd.state <- Active (HalfClosed WaitingForPeer, active_request);
+      Writer.unyield t.writer;
+      Writer.wakeup t.writer;
+      request_body)
+    else (
+      let request_body =
+        Body.Writer.create
+          (Bigstringaf.create (min t.settings.max_frame_size len))
+          ~writer:t.writer
+      in
+      Writer.write_request_headers
+        t.writer
+        t.hpack_encoder
+        ~priority:Priority.default_priority
+        headers_info
+        req;
+      let active_request =
+        { Respd.request = req; request_body; response_handler; trailers_handler }
+      in
+      respd.state <- Active (Open WaitingForPeer, active_request);
+      if not flush_headers_immediately then Writer.yield t.writer;
+      Body.Writer.write_string request_body body;
+      Body.Writer.close request_body;
+      Writer.wakeup t.writer;
+      request_body))
+  else
+    let request_body =
+      request
+        t
+        ~flush_headers_immediately
+        ~end_stream:false
+        ~trailers_handler
+        req
+        ~error_handler
+        ~response_handler
+    in
+    Body.Writer.write_string request_body body;
+    Body.Writer.close request_body;
+    request_body
 (* XXX: we store PING callbacks in FIFO order. Would it ever be the case that
  * the receipt of a PING frame acknowledges a later callback? If so, we'd need
  * to disallow sending custom PING payloads and generate a random payload that

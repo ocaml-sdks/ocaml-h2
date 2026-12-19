@@ -861,6 +861,16 @@ module Client_connection : sig
     -> error_handler:error_handler
     -> response_handler:response_handler
     -> Body.Writer.t
+
+  val request_with_string :
+     t
+    -> ?flush_headers_immediately:bool
+    -> ?trailers_handler:trailers_handler
+    -> Request.t
+    -> string
+    -> error_handler:error_handler
+    -> response_handler:response_handler
+    -> Body.Writer.t
   (** [request connection ?trailers_handler req ~error_handler
       ~response_handler]
       opens a new HTTP/2 stream with [req] and returns a request body that can
