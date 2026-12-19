@@ -442,6 +442,64 @@ let handle_headers t ~end_stream stream active_stream headers =
         t.request_handler reqd;
         wakeup_writer t))
 
+let deliver_decoded_headers
+      t
+      ~is_trailers
+      ~end_stream
+      stream
+      active_stream
+      headers
+  =
+  let (Scheduler.Stream { descriptor = reqd; _ }) = stream in
+  if not is_trailers
+  then
+    if t.draining
+    then (
+      t.current_client_streams <- t.current_client_streams + 1;
+      report_stream_error t reqd.Stream.id Error_code.RefusedStream)
+    else (
+      (* Note:
+       *   the highest stream identifier that the server has seen is set here
+       *   (as opposed to when the stream was first opened - when handling
+       *   the first HEADERS frame) because it refers to the highest stream
+       *   identifier that the server will process.
+       *
+       * From RFC7540§6.8:
+       *   The last stream identifier in the GOAWAY frame contains the
+       *   highest-numbered stream identifier for which the sender of the
+       *   GOAWAY frame might have taken some action on or might yet take
+       *   action on. All streams up to and including the identified stream
+       *   might have been processed in some way. *)
+      t.max_client_stream_id <- reqd.Stream.id;
+      (* `handle_headers` will take care of transitioning the stream state *)
+      handle_headers t ~end_stream stream active_stream headers)
+  else if Headers.trailers_valid headers
+  then (
+    active_stream.Reqd.trailers_parser <- None;
+    match reqd.state with
+    | Active (Open (ActiveMessage request_info), active_stream) ->
+      let short_body =
+        match Message.body_length request_info.request.headers with
+        | `Fixed len -> Int64.compare request_info.request_body_bytes len < 0
+        | `Unknown | `Error _ -> false
+      in
+      if short_body
+      then set_error_and_handle t reqd `Bad_request ProtocolError
+      else (
+        Reqd.deliver_trailer_headers reqd headers;
+        let request_body = Reqd.request_body reqd in
+        if Reqd.requires_output reqd
+        then reqd.state <- Active (HalfClosed request_info, active_stream)
+        else Stream.finish_stream reqd Finished;
+        Body.Reader.close request_body)
+    | _ -> ())
+  else
+    (* From RFC7540§8.1.2.1:
+     *   Pseudo-header fields MUST NOT appear in trailers. Endpoints MUST
+     *   treat a request or response that contains undefined or invalid
+     *   pseudo-header fields as malformed (Section 8.1.2.6). *)
+    set_error_and_handle t reqd `Bad_request ProtocolError
+
 let handle_headers_block
       t
       ?(is_trailers = false)
@@ -452,7 +510,6 @@ let handle_headers_block
       headers_block
   =
   let open AB in
-  let (Scheduler.Stream { descriptor = reqd; _ }) = stream in
   let end_headers = Flags.test_end_header flags in
   (* From RFC7540§6.10:
    *   An endpoint receiving HEADERS, PUSH_PROMISE, or CONTINUATION
@@ -467,61 +524,13 @@ let handle_headers_block
     let parse_state' = AB.feed parse_state' `Eof in
     match parse_state' with
     | Done (_, Ok headers) ->
-      if not is_trailers
-      then
-        if t.draining
-        then (
-          t.current_client_streams <- t.current_client_streams + 1;
-          report_stream_error t reqd.Stream.id Error_code.RefusedStream)
-        else (
-          (* Note:
-           *   the highest stream identifier that the server has seen is set here
-           *   (as opposed to when the stream was first opened - when handling
-           *   the first HEADERS frame) because it refers to the highest stream
-           *   identifier that the server will process.
-           *
-           * From RFC7540§6.8:
-           *   The last stream identifier in the GOAWAY frame contains the
-           *   highest-numbered stream identifier for which the sender of the
-           *   GOAWAY frame might have taken some action on or might yet take
-           *   action on. All streams up to and including the identified stream
-           *   might have been processed in some way. *)
-          t.max_client_stream_id <- reqd.Stream.id;
-          (* `handle_headers` will take care of transitioning the stream
-             state *)
-          handle_headers
-            t
-            ~end_stream:partial_headers.end_stream
-            stream
-            active_stream
-            headers)
-      else if Headers.trailers_valid headers
-      then (
-        active_stream.Reqd.trailers_parser <- None;
-        match reqd.state with
-        | Active (Open (ActiveMessage request_info), active_stream) ->
-          let short_body =
-            match Message.body_length request_info.request.headers with
-            | `Fixed len ->
-              Int64.compare request_info.request_body_bytes len < 0
-            | `Unknown | `Error _ -> false
-          in
-          if short_body
-          then set_error_and_handle t reqd `Bad_request ProtocolError
-          else (
-            Reqd.deliver_trailer_headers reqd headers;
-            let request_body = Reqd.request_body reqd in
-            if Reqd.requires_output reqd
-            then reqd.state <- Active (HalfClosed request_info, active_stream)
-            else Stream.finish_stream reqd Finished;
-            Body.Reader.close request_body)
-        | _ -> ())
-      else
-        (* From RFC7540§8.1.2.1:
-         *   Pseudo-header fields MUST NOT appear in trailers. Endpoints MUST
-         *   treat a request or response that contains undefined or invalid
-         *   pseudo-header fields as malformed (Section 8.1.2.6). *)
-        set_error_and_handle t reqd `Bad_request ProtocolError
+      deliver_decoded_headers
+        t
+        ~is_trailers
+        ~end_stream:partial_headers.end_stream
+        stream
+        active_stream
+        headers
     (* From RFC7540§4.3:
      *   A decoding error in a header block MUST be treated as a connection
      *   error (Section 5.4.1) of type COMPRESSION_ERROR. *)
@@ -588,43 +597,51 @@ let process_first_headers_block t frame_header stream headers_block =
   let (Scheduler.Stream { descriptor = reqd; _ }) = stream in
   let { Frame.stream_id; flags; _ } = frame_header in
   let end_headers = Flags.test_end_header flags in
-  let headers_block_length = Bigstringaf.length headers_block in
-  let initial_buffer_size =
-    if end_headers
-    then headers_block_length
-    else
-      (* Conservative estimate that there's only going to be one CONTINUATION
-       * frame. *)
-      2 * headers_block_length
-  in
-  (* The fragment in the HEADERS frame can be empty, the block coming in
-   * CONTINUATION frames. Angstrom wants a buffer of at least one byte, and
-   * cannot grow a buffer of one byte: it multiplies its size by 3/2. *)
-  let initial_buffer_size = max 2 initial_buffer_size in
-  let partial_headers =
-    { Stream.parse_state =
-        AB.parse
-          ~initial_buffer_size
-          (Hpack.Decoder.decode_headers t.hpack_decoder)
-    ; end_stream = Flags.test_end_stream flags
-    }
-  in
   let active_stream =
     Reqd.create_active_stream
       t.hpack_encoder
       t.config.response_body_buffer_size
       (create_push_stream t)
   in
-  reqd.Stream.state <-
-    Active (Open (PartialHeaders partial_headers), active_stream);
-  if not end_headers then t.receiving_headers_for_stream <- Some stream_id;
-  handle_headers_block
-    t
-    stream
-    active_stream
-    partial_headers
-    flags
-    headers_block
+  if end_headers
+  then (
+    reqd.Stream.state <- Active (Open WaitingForPeer, active_stream);
+    match
+      Hpack.Decoder.decode_headers_bigstring t.hpack_decoder headers_block
+    with
+    | Ok headers ->
+      deliver_decoded_headers
+        t
+        ~is_trailers:false
+        ~end_stream:(Flags.test_end_stream flags)
+        stream
+        active_stream
+        headers
+    | Error _ -> report_connection_error t Error_code.CompressionError)
+  else
+    let headers_block_length = Bigstringaf.length headers_block in
+    (* Conservative estimate that there's only going to be one CONTINUATION
+     * frame. The fragment in the HEADERS frame can be empty; Angstrom wants a
+     * buffer of at least two bytes to grow it. *)
+    let initial_buffer_size = max 2 (2 * headers_block_length) in
+    let partial_headers =
+      { Stream.parse_state =
+          AB.parse
+            ~initial_buffer_size
+            (Hpack.Decoder.decode_headers t.hpack_decoder)
+      ; end_stream = Flags.test_end_stream flags
+      }
+    in
+    reqd.Stream.state <-
+      Active (Open (PartialHeaders partial_headers), active_stream);
+    t.receiving_headers_for_stream <- Some stream_id;
+    handle_headers_block
+      t
+      stream
+      active_stream
+      partial_headers
+      flags
+      headers_block
 
 (* The size of the buffer in which a block of trailers is decoded, from the
  * fragment in the HEADERS frame, as for the first block: Angstrom's default
@@ -646,6 +663,20 @@ let process_trailer_headers t stream active_stream frame_header headers_block =
      *   header block here, treat it as a connection error of type
      *   PROTOCOL_ERROR so the HPACK decoder state cannot desynchronize. *)
     report_connection_error t Error_code.ProtocolError
+  else if Flags.test_end_header flags
+  then
+    match
+      Hpack.Decoder.decode_headers_bigstring t.hpack_decoder headers_block
+    with
+    | Ok headers ->
+      deliver_decoded_headers
+        t
+        ~is_trailers:true
+        ~end_stream
+        stream
+        active_stream
+        headers
+    | Error _ -> report_connection_error t Error_code.CompressionError
   else
     let partial_headers =
       { Stream.parse_state =
@@ -657,8 +688,7 @@ let process_trailer_headers t stream active_stream frame_header headers_block =
       }
     in
     active_stream.Reqd.trailers_parser <- Some partial_headers;
-    if not Flags.(test_end_header flags)
-    then t.receiving_headers_for_stream <- Some stream_id;
+    t.receiving_headers_for_stream <- Some stream_id;
     (* trailer headers: RFC7230§4.4 *)
     handle_trailer_headers
       t

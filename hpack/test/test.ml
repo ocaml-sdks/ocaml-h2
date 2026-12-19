@@ -113,6 +113,15 @@ let decode_headers decoder size wire =
     | Some (Ok headers) -> List.rev headers
     | Some _ | None -> assert false)
 
+let decode_headers_direct decoder size wire =
+  match Decoder.set_capacity decoder size with
+  | Error _ -> assert false
+  | Ok () ->
+    let bs = Bigstringaf.of_string ~off:0 ~len:(String.length wire) wire in
+    (match Decoder.decode_headers_bigstring decoder bs with
+    | Ok headers -> List.rev headers
+    | Error _ -> assert false)
+
 let decode cases =
   let encoder = Encoder.create 4096 in
   (* Note: Encoders and decoders are stateful. To check rountripping we need to
@@ -133,11 +142,15 @@ let decode cases =
      decoding the same headers multiple times will make the compressed payload
      smaller. We check that too. *)
   let decoder1 = Decoder.create 65536 in
+  let decoder1_direct = Decoder.create 65536 in
   let decoder2 = Decoder.create 65536 in
   List.iter
     (fun (size, wire, headers) ->
        Encoder.set_capacity encoder size;
        let decoded_headers = decode_headers decoder1 size wire in
+       let decoded_headers_direct =
+         decode_headers_direct decoder1_direct size wire
+       in
        Alcotest.(check int)
          "same length"
          (List.length headers)
@@ -148,6 +161,16 @@ let decode cases =
               check header_testable "Headers are decoded correctly" h1 h2))
          headers
          decoded_headers;
+       Alcotest.(check int)
+         "direct same length"
+         (List.length headers)
+         (List.length decoded_headers_direct);
+       List.iter2
+         (fun h1 h2 ->
+            Alcotest.(
+              check header_testable "Headers are decoded directly" h1 h2))
+         headers
+         decoded_headers_direct;
        (* roundtripping *)
        let encoded = encode_headers encoder decoded_headers in
        let decoded_headers' = decode_headers decoder2 size encoded in
@@ -593,6 +616,31 @@ let test_table_growth () =
   let fourth = encode_headers encoder hs in
   check "Fourth block, smaller table" (decode_headers decoder 1024 fourth)
 
+let test_direct_decoder_errors () =
+  let check_err label wire =
+    let dec = Decoder.create 4096 in
+    let bs = Bigstringaf.of_string ~off:0 ~len:(String.length wire) wire in
+    match Decoder.decode_headers_bigstring dec bs with
+    | Error Decoding_error -> ()
+    | Ok _ -> Alcotest.fail ("expected Decoding_error for " ^ label)
+  in
+  (* Index 0 is invalid (RFC 7541 §6.1) *)
+  check_err "index 0" "\x80";
+  (* Out-of-bounds index *)
+  check_err "index > table" "\xfe";
+  (* Truncated multi-byte integer *)
+  check_err "truncated int" "\xff\x80";
+  (* Overflowing multi-byte integer *)
+  check_err "overflow int" ("\xff" ^ String.make 12 '\xff' ^ "\x01");
+  (* Truncated literal string *)
+  check_err "truncated string" "\x40\x05abc";
+  (* Invalid Huffman padding (not all 1-bits) *)
+  check_err "bad huffman padding" "\x40\x81\x00\x01a";
+  (* Dynamic table size update after a header *)
+  check_err "table size update after header" "\x82\x20";
+  (* Dynamic table size update exceeding max capacity *)
+  check_err "table size > max" "\x3f\xe1\x2f"
+
 let () =
   let fixtures_dir = "hpack-test-case" in
   let raw_data_dir = Filename.concat fixtures_dir "raw-data" in
@@ -631,5 +679,8 @@ let () =
        ; "Damaged blocks", `Quick, test_damaged_blocks
        ; "Huffman's code, every byte", `Quick, test_huffman_every_byte
        ; "Dynamic tables that grow and shrink", `Quick, test_table_growth
+       ; ( "Direct decoder rejects malformed HPACK inputs"
+         , `Quick
+         , test_direct_decoder_errors )
        ] )
     :: suites)

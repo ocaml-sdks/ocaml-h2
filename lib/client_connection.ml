@@ -577,6 +577,46 @@ let handle_headers t ~end_stream stream headers =
       (* Unreachable. This function is only invoked if the stream is active. *)
       assert false)
 
+let deliver_decoded_headers t ~is_trailers ~end_stream stream headers =
+  let (Scheduler.Stream { descriptor = respd; _ }) = stream in
+  if not is_trailers
+  then
+    (* `handle_headers` will take care of transitioning the stream state *)
+    if is_interim_response respd headers
+    then handle_interim_response t ~end_stream respd
+    else handle_headers t ~end_stream stream headers
+  else if
+    match respd.state with
+    | Active
+        ( ( Open (ActiveMessage response_info)
+          | HalfClosed (ActiveMessage response_info) )
+        , _ ) ->
+      Respd.body_shorter_than_its_length response_info
+    | _ -> false
+  then
+    (* The trailers end the stream: fewer bytes than the server declared. *)
+    set_error_and_handle
+      t
+      respd
+      (`Malformed_response "the body is shorter than its content-length")
+      ProtocolError
+  else
+    match Headers.trailers_error headers with
+    | None ->
+      (* Before the trailers handler, which may cancel the request. *)
+      let response_body = Respd.response_body_exn respd in
+      Respd.deliver_trailer_headers respd headers;
+      Body.Reader.close response_body;
+      (* The trailers end the response: the HEADERS frame that carries
+       * them has the END_STREAM flag set (see {!process_trailer_headers}). *)
+      Respd.close_stream respd
+    | Some message ->
+      (* From RFC7540§8.1.2.6:
+       *   Malformed requests or responses that are detected MUST be
+       *   treated as a stream error (Section 5.4.2) of type
+       *   PROTOCOL_ERROR. *)
+      set_error_and_handle t respd (`Malformed_response message) ProtocolError
+
 let handle_headers_block
       t
       ?(is_trailers = false)
@@ -586,7 +626,6 @@ let handle_headers_block
       headers_block
   =
   let open AB in
-  let (Scheduler.Stream { descriptor = respd; _ }) = stream in
   let end_headers = Flags.test_end_header flags in
   (* From RFC7540§6.10:
    *   An endpoint receiving HEADERS, PUSH_PROMISE, or CONTINUATION
@@ -601,48 +640,12 @@ let handle_headers_block
     let parse_state' = AB.feed parse_state' `Eof in
     match parse_state' with
     | Done (_, Ok headers) ->
-      if not is_trailers
-      then
-        (* `handle_headers` will take care of transitioning the stream state *)
-        let end_stream = partial_headers.end_stream in
-        if is_interim_response respd headers
-        then handle_interim_response t ~end_stream respd
-        else handle_headers t ~end_stream stream headers
-      else if
-        match respd.state with
-        | Active
-            ( ( Open (ActiveMessage response_info)
-              | HalfClosed (ActiveMessage response_info) )
-            , _ ) ->
-          Respd.body_shorter_than_its_length response_info
-        | _ -> false
-      then
-        (* The trailers end the stream: fewer bytes than the server declared. *)
-        set_error_and_handle
-          t
-          respd
-          (`Malformed_response "the body is shorter than its content-length")
-          ProtocolError
-      else (
-        match Headers.trailers_error headers with
-        | None ->
-          (* Before the trailers handler, which may cancel the request. *)
-          let response_body = Respd.response_body_exn respd in
-          Respd.deliver_trailer_headers respd headers;
-          Body.Reader.close response_body;
-          (* The trailers end the response: the HEADERS frame that carries
-           * them has the END_STREAM flag set (see {!process_trailer_headers}). *)
-          Respd.close_stream respd
-        | Some message ->
-          (* From RFC7540§8.1.2.6:
-           *   Malformed requests or responses that are detected MUST be
-           *   treated as a stream error (Section 5.4.2) of type
-           *   PROTOCOL_ERROR. *)
-          set_error_and_handle
-            t
-            respd
-            (`Malformed_response message)
-            ProtocolError)
+      deliver_decoded_headers
+        t
+        ~is_trailers
+        ~end_stream:partial_headers.end_stream
+        stream
+        headers
     (* From RFC7540§4.3:
      *   A decoding error in a header block MUST be treated as a connection
      *   error (Section 5.4.1) of type COMPRESSION_ERROR. *)
@@ -685,15 +688,28 @@ let handle_first_response_bytes
   =
   let (Scheduler.Stream { descriptor; _ }) = stream in
   let { Frame.flags; stream_id; _ } = frame_header in
-  let partial_headers = create_partial_headers t flags headers_block in
-  let remote_state = Stream.PartialHeaders partial_headers in
-  descriptor.Stream.state <-
-    (if Stream.is_open descriptor
-     then Active (Open remote_state, active_request)
-     else Active (HalfClosed remote_state, active_request));
-  if not (Flags.test_end_header flags)
-  then t.receiving_headers_for_stream <- Some stream_id;
-  handle_headers_block t stream partial_headers flags headers_block
+  if Flags.test_end_header flags
+  then
+    match
+      Hpack.Decoder.decode_headers_bigstring t.hpack_decoder headers_block
+    with
+    | Ok headers ->
+      deliver_decoded_headers
+        t
+        ~is_trailers:false
+        ~end_stream:(Flags.test_end_stream flags)
+        stream
+        headers
+    | Error _ -> report_connection_error t Error_code.CompressionError
+  else
+    let partial_headers = create_partial_headers t flags headers_block in
+    let remote_state = Stream.PartialHeaders partial_headers in
+    descriptor.Stream.state <-
+      (if Stream.is_open descriptor
+       then Active (Open remote_state, active_request)
+       else Active (HalfClosed remote_state, active_request));
+    t.receiving_headers_for_stream <- Some stream_id;
+    handle_headers_block t stream partial_headers flags headers_block
 
 (* The size of the buffer in which a block of trailers is decoded, from the
  * fragment in the HEADERS frame, as for the first block: Angstrom's default
@@ -774,6 +790,14 @@ let process_trailer_headers t stream active_response frame_header headers_block 
      * encoder's: dropped without being decoded, it leaves the table out of
      * step, and the blocks that follow decode to other headers. *)
     discard_headers_frame t frame_header headers_block)
+  else if Flags.test_end_header flags
+  then
+    match
+      Hpack.Decoder.decode_headers_bigstring t.hpack_decoder headers_block
+    with
+    | Ok headers ->
+      deliver_decoded_headers t ~is_trailers:true ~end_stream stream headers
+    | Error _ -> report_connection_error t Error_code.CompressionError
   else
     let partial_headers =
       { Stream.parse_state =
@@ -785,8 +809,7 @@ let process_trailer_headers t stream active_response frame_header headers_block 
       }
     in
     active_response.Respd.trailers_parser <- Some partial_headers;
-    if not Flags.(test_end_header flags)
-    then t.receiving_headers_for_stream <- Some stream_id;
+    t.receiving_headers_for_stream <- Some stream_id;
     (* trailer headers: RFC7230§4.4 *)
     handle_trailer_headers t stream partial_headers flags headers_block
 
