@@ -2576,6 +2576,158 @@ module Server_connection_tests = struct
     | _ -> Alcotest.fail "Expected idle connection to close after GOAWAY");
     Alcotest.(check bool) "Idle connection is closed" true (is_closed t)
 
+  let frame_types_of_write t =
+    match next_write_operation t with
+    | `Write iovecs ->
+      let frames = parse_frames (Write_operation.iovecs_to_string iovecs) in
+      report_write_result t (`Ok (IOVec.lengthv iovecs));
+      List.map
+        (fun Frame.{ frame_header = { stream_id; _ }; frame_payload } ->
+           let name =
+             match frame_payload with
+             | Frame.GoAway (_, Error_code.NoError, _) -> "GOAWAY(NO_ERROR)"
+             | GoAway _ -> "GOAWAY"
+             | Headers _ -> "HEADERS"
+             | Data _ -> "DATA"
+             | RSTStream e -> "RST_STREAM(" ^ Error_code.to_string e ^ ")"
+             | Settings _ -> "SETTINGS"
+             | _ -> "other"
+           in
+           Printf.sprintf "%ld %s" stream_id name)
+        frames
+    | `Yield -> [ "yield" ]
+    | `Close _ -> [ "close" ]
+
+  let raw_frame ~typ ~flags ~stream payload =
+    let b = Bytes.make 9 '\000' in
+    Bytes.set_uint16_be b 1 (String.length payload);
+    Bytes.set_uint8 b 3 typ;
+    Bytes.set_uint8 b 4 flags;
+    Bytes.set_int32_be b 5 stream;
+    Bytes.to_string b ^ payload
+
+  (* The client's GOAWAY(NO_ERROR) says that it opens no more streams: it
+     still waits for its responses. *)
+  let test_client_goaway () =
+    let reqds = ref [] in
+    let t =
+      create_and_handle_preface ~error_handler (fun reqd ->
+        reqds := reqd :: !reqds)
+    in
+    read_string t (raw_frame ~typ:1 ~flags:5 ~stream:1l "\x82\x86\x84");
+    let goaway = raw_frame ~typ:7 ~flags:0 ~stream:0l (String.make 8 '\000') in
+    read_string t goaway;
+    Alcotest.(check (list string))
+      "GOAWAY in return"
+      [ "0 GOAWAY(NO_ERROR)" ]
+      (frame_types_of_write t);
+    Alcotest.(check bool) "not closed" false (is_closed t);
+    Reqd.respond_with_string (List.hd !reqds) (Response.create `OK) "done";
+    Alcotest.(check (list string))
+      "the response"
+      [ "1 HEADERS"; "1 DATA" ]
+      (frame_types_of_write t);
+    Alcotest.(check (list string))
+      "then the end"
+      [ "close" ]
+      (frame_types_of_write t);
+    (* Without a request in progress, the connection closes at once. *)
+    let t = create_and_handle_preface ~error_handler (fun _ -> assert false) in
+    read_string t goaway;
+    Alcotest.(check (list string))
+      "GOAWAY in return, idle"
+      [ "0 GOAWAY(NO_ERROR)" ]
+      (frame_types_of_write t);
+    Alcotest.(check (list string))
+      "then the end, idle"
+      [ "close" ]
+      (frame_types_of_write t)
+
+  (* Headers over [max_header_list_size], whatever the size of the block, are
+     an error of the stream: the next request can use the table that their
+     block changed. *)
+  let test_max_header_list_size () =
+    let config = { Config.default with max_header_list_size = Some 1000 } in
+    let errors = ref [] in
+    let requests = ref [] in
+    let error_handler ?request:_ error start =
+      errors := error :: !errors;
+      Body.Writer.close (start Headers.empty)
+    in
+    let t =
+      create_and_handle_preface ~config ~error_handler (fun reqd ->
+        requests := Reqd.request reqd :: !requests;
+        Reqd.respond_with_string reqd (Response.create `OK) "")
+    in
+    let get = "\x82\x86\x84" in
+    let add = "\x40\x03x-a\x64" ^ String.make 100 'a' in
+    let bomb = get ^ add ^ String.make 100 '\xbe' in
+    let too_large = function
+      | `Request_header_fields_too_large -> true
+      | _ -> false
+    in
+    read_string t (raw_frame ~typ:1 ~flags:5 ~stream:1l bomb);
+    Alcotest.(check int) "no request" 0 (List.length !requests);
+    Alcotest.(check bool) "431" true (List.for_all too_large !errors);
+    Alcotest.(check int) "one error" 1 (List.length !errors);
+    Alcotest.(check int) "counted" 1 (client_errors t);
+    (* In two frames. *)
+    read_string t (raw_frame ~typ:1 ~flags:1 ~stream:3l bomb);
+    read_string t (raw_frame ~typ:9 ~flags:4 ~stream:3l "\xbe");
+    Alcotest.(check int) "two errors" 2 (List.length !errors);
+    (* In trailers. *)
+    read_string t (raw_frame ~typ:1 ~flags:4 ~stream:5l "\x83\x86\x84");
+    Alcotest.(check int) "a request" 1 (List.length !requests);
+    read_string
+      t
+      (raw_frame ~typ:1 ~flags:5 ~stream:5l (String.make 100 '\xbe'));
+    read_string t (raw_frame ~typ:1 ~flags:5 ~stream:7l (get ^ "\xbe"));
+    Alcotest.(check int) "another request" 2 (List.length !requests);
+    Alcotest.(check (option string))
+      "with a header of the table"
+      (Some (String.make 100 'a'))
+      (Headers.get (List.hd !requests).headers "x-a");
+    Alcotest.(check bool) "not closed" false (is_closed t)
+
+  (* The errors that a client makes the server answer with a reset. *)
+  let test_client_errors () =
+    let reqds = ref [] in
+    let config = { Config.default with max_concurrent_streams = 1l } in
+    let t =
+      create_and_handle_preface ~config ~error_handler (fun reqd ->
+        reqds := reqd :: !reqds)
+    in
+    let check label n =
+      Alcotest.(check int) label n (client_errors t);
+      ignore (frame_types_of_write t)
+    in
+    let get stream = raw_frame ~typ:1 ~flags:5 ~stream "\x82\x86\x84" in
+    let window_update stream n =
+      raw_frame ~typ:8 ~flags:0 ~stream ("\000\000\000" ^ n)
+    in
+    read_string t (get 1l);
+    read_string t (window_update 1l "\001");
+    check "none" 0;
+    Alcotest.(check bool) "open" false (Reqd.is_reset (List.hd !reqds));
+    read_string t (window_update 1l "\000");
+    check "WINDOW_UPDATE 0" 1;
+    Alcotest.(check bool) "reset" true (Reqd.is_reset (List.hd !reqds));
+    (* The slot is free, though the handler has not ended. *)
+    read_string t (get 3l);
+    Alcotest.(check int) "another request" 2 (List.length !reqds);
+    read_string t (raw_frame ~typ:0 ~flags:0 ~stream:3l "x");
+    check "DATA after END_STREAM" 2;
+    read_string t (get 5l);
+    read_string t (get 7l);
+    check "a stream refused, before the client's SETTINGS ACK" 2;
+    read_string t (raw_frame ~typ:4 ~flags:1 ~stream:0l "");
+    read_string t (get 9l);
+    check "too many streams" 3;
+    (* The client's own reset is not one of these. *)
+    read_string t (raw_frame ~typ:3 ~flags:0 ~stream:5l "\000\000\000\008");
+    check "RST_STREAM" 3;
+    Alcotest.(check bool) "reset" true (Reqd.is_reset (List.hd !reqds))
+
   (* TODO: test graceful shutdown, allowing lower numbered streams to
      complete. *)
   (* Frame type, stream and END_STREAM flag of each frame. *)
@@ -3240,6 +3392,9 @@ module Server_connection_tests = struct
     ; ( "graceful GOAWAY refuses new streams and lets active streams finish"
       , `Quick
       , test_graceful_goaway )
+    ; "the client's GOAWAY(NO_ERROR)", `Quick, test_client_goaway
+    ; "max_header_list_size", `Quick, test_max_header_list_size
+    ; "client_errors", `Quick, test_client_errors
     ; ( "graceful GOAWAY on idle connection closes after flushing GOAWAY"
       , `Quick
       , test_graceful_goaway_idle )

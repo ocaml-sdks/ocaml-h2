@@ -226,6 +226,9 @@ module Writer = struct
 
   let is_closed t = Faraday.is_closed t.faraday
   let has_pending_output t = Faraday.has_pending_output t.faraday
+
+  (* The bytes not handed to the connection's writer yet. *)
+  let pending_bytes t = Faraday.pending_bytes t.faraday - t.buffered_bytes
   let stream_id t = t.stream_id
 
   let close_and_drain t =

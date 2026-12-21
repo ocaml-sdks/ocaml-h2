@@ -719,6 +719,7 @@ module Writer = struct
   let drained_bytes t = t.drained_bytes
   let free_bytes_in_buffer t = Faraday.free_bytes_in_buffer t.encoder
   let has_pending_output t = Faraday.has_pending_output t.encoder
+  let pending_bytes t = Faraday.pending_bytes t.encoder
 
   let data_budget t ~max_frame =
     if t.data_busy && Faraday.has_pending_output t.encoder

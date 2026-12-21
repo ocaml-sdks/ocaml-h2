@@ -41,6 +41,7 @@ type t =
   ; max_concurrent_streams : int32
   ; initial_window_size : int32
   ; initial_connection_window_size : int32 option
+  ; max_header_list_size : int option
   }
 
 let default =
@@ -85,6 +86,9 @@ let default =
      *   connection flow-control window can only be changed using
      *   WINDOW_UPDATE frames. *)
     initial_connection_window_size = None
+  ; (* Indicates the size of the largest header list that a server accepts, as
+     * SETTINGS_MAX_HEADER_LIST_SIZE tells the client. *)
+    max_header_list_size = None
   }
 
 let connection_window_size t =
@@ -97,6 +101,7 @@ let to_settings
       ; max_concurrent_streams
       ; initial_window_size
       ; enable_server_push
+      ; max_header_list_size
       ; _
       }
   =
@@ -105,4 +110,5 @@ let to_settings
   ; max_concurrent_streams
   ; initial_window_size
   ; enable_push = enable_server_push
+  ; max_header_list_size
   }

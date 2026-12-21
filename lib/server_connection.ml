@@ -50,6 +50,7 @@ type request_handler = Reqd.t -> unit
 
 type error =
   [ `Bad_request
+  | `Request_header_fields_too_large
   | `Internal_server_error
   | `Exn of exn
   ]
@@ -80,6 +81,9 @@ type t =
     (* The bytes read by the application that are not yet given back to the
      * connection's flow-control window. See {!give_back}. *)
   ; mutable connection_credit : int32
+    (* The stream errors that the client's frames caused. See
+     * {!client_errors}. *)
+  ; mutable client_errors : int
     (* From RFC7540§4.3:
      *   Header compression is stateful. One compression context and one
      *   decompression context are used for the entire connection. *)
@@ -88,6 +92,9 @@ type t =
   }
 
 let is_closed t = Reader.is_closed t.reader && Writer.is_closed t.writer
+let client_errors t = t.client_errors
+let client_error t = t.client_errors <- t.client_errors + 1
+let pending_output_bytes t = Writer.pending_bytes t.writer
 let wakeup_writer t = Writer.wakeup t.writer
 let shutdown_reader t = Reader.force_close t.reader
 
@@ -175,15 +182,18 @@ let report_error t = function
       ()
     | Some { state = Idle; _ } | None ->
       if not (was_closed_or_implicitly_closed t stream_id)
-      then
+      then (
         (* Possible if the stream is in the Idle state (e.g. a PRIORITY frame
          * with a FRAME_SIZE_ERROR or self-dependency). Sending RST_STREAM
          * without transitioning an Idle stream to Closed avoids leaving a
          * Closed entry with id > max_client_stream_id whose state would flip
          * back to Idle once TTL expires. *)
         let frame_info = Writer.make_frame_info stream_id in
-        Writer.write_rst_stream t.writer frame_info error
-    | Some reqd -> Stream.reset_stream reqd error);
+        client_error t;
+        Writer.write_rst_stream t.writer frame_info error)
+    | Some reqd ->
+      client_error t;
+      Stream.reset_stream reqd error);
     wakeup_writer t
 
 let report_connection_error t ?(reason = "") error =
@@ -218,8 +228,15 @@ let goaway ?(error = Error_code.NoError) ?(reason = "") t =
       wakeup_writer t)
   | _ -> report_connection_error t ~reason error
 
+(* The client may not have seen the GOAWAY or SETTINGS frame yet that makes the
+ * server refuse its stream: this is not one of the [client_errors]. *)
+let refuse_stream t reqd =
+  Stream.reset_stream reqd Error_code.RefusedStream;
+  wakeup_writer t
+
 let set_error_and_handle ?request t stream error error_code =
   assert (request = None);
+  client_error t;
   Reqd.report_error stream error error_code;
   wakeup_writer t
 
@@ -379,7 +396,7 @@ let handle_headers t ~end_stream stream active_stream headers =
        *
        * Note: if there are pending SETTINGS to acknowledge, assume there was a
        * race condition and let the client retry. *)
-      report_stream_error t reqd.Stream.id Error_code.RefusedStream
+      refuse_stream t reqd
     else report_stream_error t reqd.Stream.id Error_code.ProtocolError
   else (
     reqd.state <- Active (Open FullHeaders, active_stream);
@@ -388,13 +405,30 @@ let handle_headers t ~end_stream stream active_stream headers =
      *   states count toward the maximum number of streams that an endpoint is
      *   permitted to open. *)
     t.current_client_streams <- t.current_client_streams + 1;
-    match Headers.method_path_and_scheme_or_malformed headers with
+    match
+      match headers with
+      | Ok headers ->
+        (match Headers.method_path_and_scheme_or_malformed headers with
+        | `Malformed -> `Malformed
+        | `Valid request -> `Valid (headers, request))
+      | Error `Too_large -> `Too_large
+    with
+    | `Too_large ->
+      (* From RFC9113§10.5.1:
+       *   A server that receives a larger field section than it is willing to
+       *   handle can send an HTTP 431 (Request Header Fields Too Large)
+       *   status code *)
+      set_error_and_handle
+        t
+        reqd
+        `Request_header_fields_too_large
+        EnhanceYourCalm
     | `Malformed ->
       (* From RFC7540§8.1.2.6:
        *   For malformed requests, a server MAY send an HTTP response prior to
        *   closing or resetting the stream. *)
       set_error_and_handle t reqd `Bad_request ProtocolError
-    | `Valid (meth, path, scheme) ->
+    | `Valid (headers, (meth, path, scheme)) ->
       (* From RFC9113§8.1.1:
        *   A request or response is also malformed if the value of a
        *   content-length header field does not equal the sum of the DATA frame
@@ -473,36 +507,47 @@ let deliver_decoded_headers
      * [goaway_last_stream_id] freezes the value advertised in GOAWAY. *)
     t.max_client_stream_id <- reqd.Stream.id;
     if t.draining
-    then report_stream_error t reqd.Stream.id Error_code.RefusedStream
+    then refuse_stream t reqd
     else
       (* `handle_headers` will take care of transitioning the stream state *)
       handle_headers t ~end_stream stream active_stream headers)
-  else if Headers.trailers_valid headers
-  then (
-    active_stream.Reqd.trailers_parser <- None;
-    match reqd.state with
-    | Active (Open (ActiveMessage request_info), active_stream) ->
-      let short_body =
-        match Message.body_length request_info.request.headers with
-        | `Fixed len -> Int64.compare request_info.request_body_bytes len < 0
-        | `Unknown | `Error _ -> false
-      in
-      if short_body
-      then set_error_and_handle t reqd `Bad_request ProtocolError
-      else (
-        Reqd.deliver_trailer_headers reqd headers;
-        let request_body = Reqd.request_body reqd in
-        if Reqd.requires_output reqd
-        then reqd.state <- Active (HalfClosed request_info, active_stream)
-        else Stream.finish_stream reqd Finished;
-        Body.Reader.close request_body)
-    | _ -> ())
   else
-    (* From RFC7540§8.1.2.1:
-     *   Pseudo-header fields MUST NOT appear in trailers. Endpoints MUST
-     *   treat a request or response that contains undefined or invalid
-     *   pseudo-header fields as malformed (Section 8.1.2.6). *)
-    set_error_and_handle t reqd `Bad_request ProtocolError
+    match headers with
+    | Error `Too_large ->
+      set_error_and_handle
+        t
+        reqd
+        `Request_header_fields_too_large
+        EnhanceYourCalm
+    | Ok headers when Headers.trailers_valid headers ->
+      active_stream.Reqd.trailers_parser <- None;
+      (match reqd.state with
+      | Active (Open (ActiveMessage request_info), active_stream) ->
+        let short_body =
+          match Message.body_length request_info.request.headers with
+          | `Fixed len -> Int64.compare request_info.request_body_bytes len < 0
+          | `Unknown | `Error _ -> false
+        in
+        if short_body
+        then set_error_and_handle t reqd `Bad_request ProtocolError
+        else (
+          Reqd.deliver_trailer_headers reqd headers;
+          let request_body = Reqd.request_body reqd in
+          if Reqd.requires_output reqd
+          then reqd.state <- Active (HalfClosed request_info, active_stream)
+          else Stream.finish_stream reqd Finished;
+          Body.Reader.close request_body)
+      | _ -> ())
+    | Ok _ ->
+      (* From RFC7540§8.1.2.1:
+       *   Pseudo-header fields MUST NOT appear in trailers. Endpoints MUST
+       *   treat a request or response that contains undefined or invalid
+       *   pseudo-header fields as malformed (Section 8.1.2.6). *)
+      set_error_and_handle t reqd `Bad_request ProtocolError
+
+(* The headers of a block, or that they are over the limit: that is an error of
+ * the stream only, as the block was decoded to its end. *)
+let within_limit headers = Result.map_error (fun _ -> `Too_large) headers
 
 let handle_headers_block
       t
@@ -527,18 +572,18 @@ let handle_headers_block
     t.receiving_headers_for_stream <- None;
     let parse_state' = AB.feed parse_state' `Eof in
     match parse_state' with
-    | Done (_, Ok headers) ->
+    | Done (_, ((Ok _ | Error Hpack.Header_list_too_large) as headers)) ->
       deliver_decoded_headers
         t
         ~is_trailers
         ~end_stream:partial_headers.end_stream
         stream
         active_stream
-        headers
+        (within_limit headers)
     (* From RFC7540§4.3:
      *   A decoding error in a header block MUST be treated as a connection
      *   error (Section 5.4.1) of type COMPRESSION_ERROR. *)
-    | Done (_, Error _) | Partial _ ->
+    | Done (_, Error Hpack.Decoding_error) | Partial _ ->
       report_connection_error t Error_code.CompressionError
     | Fail (_, _, message) ->
       report_connection_error t ~reason:message Error_code.CompressionError)
@@ -613,15 +658,16 @@ let process_first_headers_block t frame_header stream headers_block =
     match
       Hpack.Decoder.decode_headers_bigstring t.hpack_decoder headers_block
     with
-    | Ok headers ->
+    | (Ok _ | Error Hpack.Header_list_too_large) as headers ->
       deliver_decoded_headers
         t
         ~is_trailers:false
         ~end_stream:(Flags.test_end_stream flags)
         stream
         active_stream
-        headers
-    | Error _ -> report_connection_error t Error_code.CompressionError)
+        (within_limit headers)
+    | Error Hpack.Decoding_error ->
+      report_connection_error t Error_code.CompressionError)
   else
     let headers_block_length = Bigstringaf.length headers_block in
     (* Conservative estimate that there's only going to be one CONTINUATION
@@ -672,15 +718,16 @@ let process_trailer_headers t stream active_stream frame_header headers_block =
     match
       Hpack.Decoder.decode_headers_bigstring t.hpack_decoder headers_block
     with
-    | Ok headers ->
+    | (Ok _ | Error Hpack.Header_list_too_large) as headers ->
       deliver_decoded_headers
         t
         ~is_trailers:true
         ~end_stream
         stream
         active_stream
-        headers
-    | Error _ -> report_connection_error t Error_code.CompressionError
+        (within_limit headers)
+    | Error Hpack.Decoding_error ->
+      report_connection_error t Error_code.CompressionError
   else
     let partial_headers =
       { Stream.parse_state =
@@ -898,6 +945,7 @@ let process_data_frame
       | Closed _ ->
         send_window_update t t.streams payload_len32;
         let frame_info = Writer.make_frame_info stream_id in
+        client_error t;
         Writer.write_rst_stream t.writer frame_info Error_code.StreamClosed;
         wakeup_writer t
       (* From RFC7540§6.4:
@@ -928,6 +976,7 @@ let process_data_frame
       else (
         send_window_update t t.streams payload_len32;
         let frame_info = Writer.make_frame_info stream_id in
+        client_error t;
         Writer.write_rst_stream t.writer frame_info Error_code.StreamClosed;
         wakeup_writer t)
 
@@ -1185,14 +1234,26 @@ let process_ping_frame t { Frame.frame_header; _ } payload =
     wakeup_writer t)
 
 let process_goaway_frame t _frame ~last_stream_id:_ ~data error =
-  let reason =
-    match Bigstringaf.length data with
-    | 0 -> None
-    | len -> Some (Bigstringaf.substring data ~off:0 ~len)
-  in
-  (* TODO(anmonteiro): I think we need to allow lower numbered streams to
-   * complete. *)
-  report_connection_error t ?reason error
+  match error with
+  | Error_code.NoError ->
+    (* From RFC9113§6.8:
+     *   Activity on streams numbered lower than or equal to the last stream
+     *   identifier might still complete successfully. The sender of a GOAWAY
+     *   frame might gracefully shut down a connection by sending a GOAWAY
+     *   frame, maintaining the connection in an "open" state until all
+     *   in-progress streams complete.
+     *
+     * The client opens no more streams, and waits for the responses to its
+     * requests: the connection closes after them, as when the server starts
+     * the graceful shutdown. *)
+    goaway t
+  | _ ->
+    let reason =
+      match Bigstringaf.length data with
+      | 0 -> None
+      | len -> Some (Bigstringaf.substring data ~off:0 ~len)
+    in
+    report_connection_error t ?reason error
 
 let add_window_increment : type a.
   t -> a Scheduler.PriorityTreeNode.node -> int32 -> unit
@@ -1347,6 +1408,7 @@ let write_connection_preface t =
     { t.settings with
       initial_window_size = Settings.default.initial_window_size
     ; max_frame_size = Settings.default.max_frame_size
+    ; max_header_list_size = Settings.default.max_header_list_size
     };
   (* Now send the connection preface, including our settings for the
    * connection.
@@ -1460,8 +1522,12 @@ let create_generic ~h2c ~config ~error_handler request_handler =
       ; did_send_go_away = false
       ; unacked_settings = 0
       ; connection_credit = 0l
+      ; client_errors = 0
       ; hpack_encoder = Hpack.Encoder.(create settings.header_table_size)
-      ; hpack_decoder = Hpack.Decoder.(create settings.header_table_size)
+      ; hpack_decoder =
+          Hpack.Decoder.create
+            ?max_header_list_size:config.max_header_list_size
+            settings.header_table_size
       }
   in
   Lazy.force t
@@ -1490,7 +1556,7 @@ let handle_h2c_request t headers request_body_iovecs =
     t.max_client_stream_id <- reqd.Stream.id;
     let lengthv = Httpun_types.IOVec.lengthv request_body_iovecs in
     let end_stream = lengthv = 0 in
-    handle_headers t ~end_stream stream active_stream headers;
+    handle_headers t ~end_stream stream active_stream (Ok headers);
     let request = Reqd.request reqd in
     let request_body = Reqd.request_body reqd in
     let request_info = Reqd.create_active_request request request_body in

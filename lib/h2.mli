@@ -492,6 +492,7 @@ module IOVec : module type of Httpun_types.IOVec
 module Reqd : sig
   type error =
     [ `Bad_request
+    | `Request_header_fields_too_large
     | `Internal_server_error
     | `Exn of exn
     ]
@@ -506,8 +507,20 @@ module Reqd : sig
       have been received, or [None] if none were received (or before they
       arrive). *)
 
+  val is_reset : t -> bool
+  (** [is_reset reqd] is whether the stream ended with a RST_STREAM frame, from
+      either side: the client's, or this side's, after an error or once the
+      response is complete. The end of the request's body, if it comes from
+      this, is then not that of a complete request. *)
+
   val response : t -> Response.t option
   val response_exn : t -> Response.t
+
+  val pending_response_bytes : t -> int
+  (** [pending_response_bytes reqd] is how many bytes given as the response's
+      body are not handed to the connection's output yet: those that wait for
+      the client's flow-control windows, or for their turn. It is [0] once the
+      stream is closed. *)
 
   (** {3 Responding}
 
@@ -714,6 +727,15 @@ module Config : sig
         it at [65535], as it can only be increased; the maximum is
         [2^31 - 1]. Defaults to [None], which gives the connection
         [initial_window_size] (at least [65535]). *)
+    ; max_header_list_size : int option
+      (** [max_header_list_size] specifies the size of the largest list of
+        headers (or trailers) that a server accepts, uncompressed: the lengths
+        of the names and values, plus 32 bytes for each. It is advertised as
+        SETTINGS_MAX_HEADER_LIST_SIZE. A request over it does not reach the
+        request handler: the error handler gets
+        [`Request_header_fields_too_large], for a 431 response, and the
+        connection goes on. Clients do not use it. Defaults to [None]: no
+        limit. *)
     }
 
   val default : t
@@ -730,6 +752,7 @@ module Server_connection : sig
 
   type error =
     [ `Bad_request
+    | `Request_header_fields_too_large
     | `Internal_server_error
     | `Exn of exn
     ]
@@ -843,6 +866,19 @@ module Server_connection : sig
       have been flushed. When [error] is any other error code, this reports a
       connection error and closes the connection once the GOAWAY frame is
       flushed. *)
+
+  val client_errors : t -> int
+  (** [client_errors t] is how many stream errors the client's frames have
+      caused so far, such as malformed requests or invalid WINDOW_UPDATE
+      frames: each ends a stream, or sends a RST_STREAM frame. The streams
+      refused with REFUSED_STREAM do not count, as the client may not know the
+      limit yet. A client that causes many can make
+      the server start requests that no longer count toward
+      [max_concurrent_streams]. *)
+
+  val pending_output_bytes : t -> int
+  (** [pending_output_bytes t] is how many bytes of frames wait to be written,
+      those of the write in progress included. *)
 
   (**/**)
 end

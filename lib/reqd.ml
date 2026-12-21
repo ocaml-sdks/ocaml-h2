@@ -36,6 +36,7 @@ module Writer = Serialize.Writer
 
 type error =
   [ `Bad_request
+  | `Request_header_fields_too_large
   | `Internal_server_error
   | `Exn of exn
   ]
@@ -123,6 +124,11 @@ let request_body (t : t) =
   | Closed _ -> failwith "h2.Reqd.request_body: Stream already closed"
 
 let request_trailers (t : t) = t.trailers
+
+let is_reset (t : t) =
+  match t.state with
+  | Closed { reason = ResetByUs _ | ResetByThem _; _ } -> true
+  | Closed { reason = Finished; _ } | Idle | Reserved _ | Active _ -> false
 
 let response (t : t) =
   match t.state with
@@ -445,6 +451,16 @@ let try_with t f : (unit, exn) result =
     Error exn
 
 let error_code = Stream.error_code
+
+let pending_response_bytes (t : t) =
+  match t.state with
+  | Active (_, { response_state; _ }) | Reserved (_, { response_state; _ }) ->
+    (match response_state with
+    | Fixed { iovec = { len; _ }; _ } -> len
+    | Streaming { response_body; _ } -> Body.Writer.pending_bytes response_body
+    | Waiting | Complete _ -> 0)
+  | Idle | Closed _ -> 0
+
 (* Private API, not exposed to the user through h2.mli *)
 
 let requires_output (t : t) =

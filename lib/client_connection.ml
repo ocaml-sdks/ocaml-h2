@@ -1666,7 +1666,8 @@ let create ?(config = Config.default) ?push_handler ~error_handler () =
   in
   let settings =
     { (Config.to_settings config) with
-      (* If the caller is not going to process PUSH_PROMISE frames, just
+      max_header_list_size = None
+    ; (* If the caller is not going to process PUSH_PROMISE frames, just
        * disable it. *)
       enable_push =
         config.enable_server_push && push_handler != default_push_handler

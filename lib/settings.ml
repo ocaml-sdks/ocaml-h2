@@ -183,6 +183,11 @@ let settings_for_the_connection settings =
     then EnablePush (if settings.enable_push then 1 else 0) :: settings_list
     else settings_list
   in
+  let settings_list =
+    match settings.max_header_list_size with
+    | Some size -> MaxHeaderListSize size :: settings_list
+    | None -> settings_list
+  in
   settings_list
 
 (* From RFC9113§6.5.1:
