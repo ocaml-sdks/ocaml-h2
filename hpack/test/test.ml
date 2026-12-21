@@ -616,13 +616,72 @@ let test_table_growth () =
   let fourth = encode_headers encoder hs in
   check "Fourth block, smaller table" (decode_headers decoder 1024 fourth)
 
+(* One byte can stand for a large header of the dynamic table: the headers'
+   size is bounded, not the block's alone, and the table is right after a block
+   over the limit. *)
+let test_header_list_limit () =
+  let literal name value =
+    Printf.sprintf
+      "\x40%c%s%c%s"
+      (Char.chr (String.length name))
+      name
+      (Char.chr (String.length value))
+      value
+  in
+  let decode label decoder wire =
+    let direct, angstrom = decoder in
+    let bs = Bigstringaf.of_string ~off:0 ~len:(String.length wire) wire in
+    let a = Decoder.decode_headers_bigstring direct bs in
+    let b =
+      match
+        Angstrom.parse_bigstring
+          ~consume:All
+          (Decoder.decode_headers angstrom)
+          bs
+      with
+      | Ok r -> r
+      | Error e -> Alcotest.fail e
+    in
+    Alcotest.(check bool) (label ^ ": both decoders agree") true (a = b);
+    a
+  in
+  let create limit =
+    ( Decoder.create ~max_header_list_size:limit 4096
+    , Decoder.create ~max_header_list_size:limit 4096 )
+  in
+  let value = String.make 100 'a' in
+  (* Each takes 3 + 100 + 32 bytes. *)
+  let decoder = create (3 * 135) in
+  let count label wire =
+    match decode label decoder wire with
+    | Ok l -> List.length l
+    | Error Header_list_too_large -> -1
+    | Error Decoding_error -> Alcotest.fail (label ^ ": decoding error")
+  in
+  let check label expected wire =
+    Alcotest.(check int) label expected (count label wire)
+  in
+  check "at the limit" 3 (literal "x-a" value ^ "\xbe\xbe");
+  check "over the limit" (-1) (String.make 1000 '\xbe' ^ literal "x-b" "1");
+  (match decode "after" decoder "\xbe\xbf" with
+  | Ok [ a; b ] ->
+    Alcotest.(check string) "x-a is still there" "x-a" a.name;
+    Alcotest.(check string) "x-b was added" "x-b" b.name
+  | _ -> Alcotest.fail "expected two headers");
+  match decode "no limit" (Decoder.create 4096, Decoder.create 4096)
+          (literal "x-a" value ^ String.make 1000 '\xbe')
+  with
+  | Ok l -> Alcotest.(check int) "no limit" 1001 (List.length l)
+  | Error _ -> Alcotest.fail "expected no limit"
+
 let test_direct_decoder_errors () =
   let check_err label wire =
     let dec = Decoder.create 4096 in
     let bs = Bigstringaf.of_string ~off:0 ~len:(String.length wire) wire in
     match Decoder.decode_headers_bigstring dec bs with
     | Error Decoding_error -> ()
-    | Ok _ -> Alcotest.fail ("expected Decoding_error for " ^ label)
+    | Ok _ | Error Header_list_too_large ->
+      Alcotest.fail ("expected Decoding_error for " ^ label)
   in
   (* Index 0 is invalid (RFC 7541 §6.1) *)
   check_err "index 0" "\x80";
@@ -679,6 +738,7 @@ let () =
        ; "Damaged blocks", `Quick, test_damaged_blocks
        ; "Huffman's code, every byte", `Quick, test_huffman_every_byte
        ; "Dynamic tables that grow and shrink", `Quick, test_table_growth
+       ; "Header list over the limit", `Quick, test_header_list_limit
        ; ( "Direct decoder rejects malformed HPACK inputs"
          , `Quick
          , test_direct_decoder_errors )

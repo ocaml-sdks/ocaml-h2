@@ -40,7 +40,12 @@ type header =
   ; sensitive : bool
   }
 
-type error = Decoding_error
+type error =
+  | Decoding_error
+  | Header_list_too_large
+  (** The headers take more than the decoder's [max_header_list_size]. The
+          block was decoded to its end, so that the dynamic table is that of
+          the encoder: the decoder can go on with the next block. *)
 
 module Encoder : sig
   type t
@@ -79,10 +84,18 @@ end
 module Decoder : sig
   type t
 
-  val create : int -> t
-  (** [create capacity] initializes a decoder with a dynamic table with maximum
-      size [capacity]. This size is an approximation of the memory usage in
-      bytes.
+  val create : ?max_header_list_size:int -> int -> t
+  (** [create ?max_header_list_size capacity] initializes a decoder with a
+      dynamic table with maximum size [capacity]. This size is an approximation
+      of the memory usage in bytes.
+
+      A header block whose headers take more than [max_header_list_size] bytes
+      fails with [Header_list_too_large]; without it, there is no limit. The
+      size is that of SETTINGS_MAX_HEADER_LIST_SIZE (RFC7540§6.5.2): the sum,
+      for each header, of the lengths of its name and value, uncompressed, plus
+      32 bytes. A block can hold much more than its own size, since one byte
+      can stand for a header of the dynamic table; the headers past the limit
+      are not kept.
 
       See {{:https://tools.ietf.org/html/rfc7541#section-4.1} RFC7541§4.1} for
       more details. *)

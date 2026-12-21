@@ -36,12 +36,36 @@ open Angstrom
 type t =
   { table : Dynamic_table.t
   ; max_capacity : int
+  ; max_header_list_size : int
   }
 
-let create max_capacity =
-  { table = Dynamic_table.create max_capacity; max_capacity }
+let create ?(max_header_list_size = max_int) max_capacity =
+  { table = Dynamic_table.create max_capacity
+  ; max_capacity
+  ; max_header_list_size
+  }
 
-let set_capacity { table; max_capacity } capacity =
+(* The size of the headers of a block with one more, from RFC7540§6.5.2:
+ *   The value is based on the uncompressed size of header fields, including
+ *   the length of the name and value in octets plus an overhead of 32 octets
+ *   for each header field.
+ *
+ * Past the limit, the size does not grow, so that it cannot overflow. *)
+let add_size t size name value =
+  if size > t.max_header_list_size
+  then size
+  else size + String.length name + String.length value + 32
+
+(* The headers decoded so far, the last first, with one more: none are kept
+ * past the limit, but the block is decoded to its end, since it changes the
+ * dynamic table. *)
+let add_header t acc size header =
+  if size > t.max_header_list_size then [] else header :: acc
+
+let result t acc size =
+  if size > t.max_header_list_size then Error Header_list_too_large else Ok acc
+
+let set_capacity { table; max_capacity; _ } capacity =
   if capacity > max_capacity
   then
     (* From RFC7541§6.3:
@@ -139,29 +163,45 @@ let decode_headers_bigstring =
     in
     let table = t.table in
     try
-      let rec loop acc saw_first_header =
+      let rec loop acc size saw_first_header =
         if !pos >= limit
-        then Ok acc
+        then result t acc size
         else
           let b = read_byte () in
           if b land 0b1000_0000 <> 0
           then
             let index = decode_int b 7 in
             let name, value = get_indexed table index in
-            loop ({ name; value; sensitive = false } :: acc) true
+            let size = add_size t size name value in
+            loop
+              (add_header t acc size { name; value; sensitive = false })
+              size
+              true
           else if b land 0b1100_0000 = 0b0100_0000
           then (
             let name, value = decode_header_field table b 6 in
             Dynamic_table.add table (name, value);
-            loop ({ name; value; sensitive = false } :: acc) true)
+            let size = add_size t size name value in
+            loop
+              (add_header t acc size { name; value; sensitive = false })
+              size
+              true)
           else if b land 0b1111_0000 = 0
           then
             let name, value = decode_header_field table b 4 in
-            loop ({ name; value; sensitive = false } :: acc) true
+            let size = add_size t size name value in
+            loop
+              (add_header t acc size { name; value; sensitive = false })
+              size
+              true
           else if b land 0b1111_0000 = 0b0001_0000
           then
             let name, value = decode_header_field table b 4 in
-            loop ({ name; value; sensitive = true } :: acc) true
+            let size = add_size t size name value in
+            loop
+              (add_header t acc size { name; value; sensitive = true })
+              size
+              true
           else if b land 0b1110_0000 = 0b0010_0000
           then
             if saw_first_header
@@ -169,11 +209,11 @@ let decode_headers_bigstring =
             else
               let capacity = decode_int b 5 in
               match set_capacity t capacity with
-              | Ok () -> loop acc saw_first_header
+              | Ok () -> loop acc size saw_first_header
               | Error _ as e -> e
           else Error Decoding_error
       in
-      loop [] false
+      loop [] 0 false
     with
     | Fail -> Error Decoding_error
 
@@ -249,10 +289,10 @@ let decode_headers =
         decode_string
   in
   fun ({ table; _ } as t) ->
-    let rec loop acc saw_first_header =
+    let rec loop acc size saw_first_header =
       at_end_of_input >>= fun is_eof ->
       if is_eof
-      then return (Ok acc)
+      then return (result t acc size)
       else
         any_uint8 >>= fun b ->
         if b land 0b1000_0000 != 0
@@ -264,7 +304,11 @@ let decode_headers =
           decode_int b 7 >>= fun index ->
           match get_indexed_field table index with
           | Ok (name, value) ->
-            loop ({ name; value; sensitive = false } :: acc) true
+            let size = add_size t size name value in
+            loop
+              (add_header t acc size { name; value; sensitive = false })
+              size
+              true
           | Error _ as e -> return e
         else if b land 0b1100_0000 == 0b0100_0000
         then
@@ -280,7 +324,11 @@ let decode_headers =
              *   results in appending a header field to the decoded header list
              *   and inserting it as a new entry into the dynamic table. *)
             Dynamic_table.add table (name, value);
-            loop ({ name; value; sensitive = false } :: acc) true
+            let size = add_size t size name value in
+            loop
+              (add_header t acc size { name; value; sensitive = false })
+              size
+              true
           | Error _ as e -> return e
         else if b land 0b1111_0000 == 0
         then
@@ -291,7 +339,11 @@ let decode_headers =
            *   5.1). *)
           decode_header_field table b 4 >>= function
           | Ok (name, value) ->
-            loop ({ name; value; sensitive = false } :: acc) true
+            let size = add_size t size name value in
+            loop
+              (add_header t acc size { name; value; sensitive = false })
+              size
+              true
           | Error _ as e -> return e
         else if b land 0b1111_0000 == 0b0001_0000
         then
@@ -302,7 +354,11 @@ let decode_headers =
            *  header field without indexing (see Section 6.2.2). *)
           decode_header_field table b 4 >>= function
           | Ok (name, value) ->
-            loop ({ name; value; sensitive = true } :: acc) true
+            let size = add_size t size name value in
+            loop
+              (add_header t acc size { name; value; sensitive = true })
+              size
+              true
           | Error _ as e -> return e
         else if b land 0b1110_0000 == 0b0010_0000
         then
@@ -322,8 +378,8 @@ let decode_headers =
           else
             decode_int b 5 >>= fun capacity ->
             match set_capacity t capacity with
-            | Ok () -> loop acc saw_first_header
+            | Ok () -> loop acc size saw_first_header
             | Error _ as e -> return e
         else decoding_error
     in
-    loop [] false
+    loop [] 0 false

@@ -36,4 +36,6 @@ type header =
   ; sensitive : bool
   }
 
-type error = Decoding_error
+type error =
+  | Decoding_error
+  | Header_list_too_large
