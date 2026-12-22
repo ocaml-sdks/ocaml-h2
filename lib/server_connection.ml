@@ -84,6 +84,11 @@ type t =
     (* The stream errors that the client's frames caused. See
      * {!client_errors}. *)
   ; mutable client_errors : int
+    (* The streams that the server reset while the client could still send,
+     * with what the stream's window still allowed it then, the first reset
+     * first: see {!data_after_reset}. *)
+  ; reset_streams : (Stream_identifier.t, int32 ref) Hashtbl.t
+  ; reset_order : Stream_identifier.t Queue.t
     (* From RFC7540§4.3:
      *   Header compression is stateful. One compression context and one
      *   decompression context are used for the entire connection. *)
@@ -291,6 +296,40 @@ let give_back t pending node ~window len =
     0l)
   else pending
 
+(* The streams remembered in [reset_streams], at most. *)
+let max_reset_streams = 1024
+
+(* The server resets a stream while the client may still send on it: the
+ * client's DATA frames already on their way are not its error. From
+ * RFC7540§6.4:
+ *   [...] after sending the RST_STREAM, the sending endpoint MUST be
+ *   prepared to receive and process additional frames sent on the stream
+ *   that might have been sent by the peer prior to the arrival of the
+ *   RST_STREAM.
+ * What the stream's window allows is what may be on its way. *)
+let remember_reset t id =
+  match Scheduler.get_node t.streams id with
+  | Some (Stream { inflow; _ }) when Int32.compare inflow 0l > 0 ->
+    if Queue.length t.reset_order >= max_reset_streams
+    then Hashtbl.remove t.reset_streams (Queue.pop t.reset_order);
+    Hashtbl.replace t.reset_streams id (ref inflow);
+    Queue.push id t.reset_order
+  | Some _ | None -> ()
+
+(* Whether a DATA frame of [len] bytes for a stream that is closed was on its
+ * way when the server reset the stream, within the stream's window. Past it,
+ * the stream stays remembered, with nothing left, so that its next frames are
+ * the client's errors too. *)
+let data_after_reset t id len =
+  match Hashtbl.find_opt t.reset_streams id with
+  | Some allowed when Int32.compare len !allowed <= 0 ->
+    allowed := Int32.sub !allowed len;
+    true
+  | Some allowed ->
+    allowed := 0l;
+    false
+  | None -> false
+
 let on_close_stream t id ~active:_ (closed : Stream.closed) =
   let counted = ref false in
   (match Scheduler.find t.streams id with
@@ -299,6 +338,11 @@ let on_close_stream t id ~active:_ (closed : Stream.closed) =
     | Active ((Open (FullHeaders | ActiveMessage _) | HalfClosed _), _)
       when Stream_identifier.is_request id ->
       counted := true
+    | _ -> ());
+    (match reqd.state, closed.reason with
+    | Active (Open (FullHeaders | ActiveMessage _), _), ResetByUs _
+      when Stream_identifier.is_request id ->
+      remember_reset t id
     | _ -> ());
     (* Give unread queued request-body bytes back to the connection flow-control
      * window: once the stream is closed, [done_reading] no longer credits it.
@@ -934,7 +978,10 @@ let process_data_frame
          *   (Section 5.4.1) of type PROTOCOL_ERROR. *)
         report_connection_error t Error_code.ProtocolError
       (* This is technically in the half-closed (local) state *)
-      | Closed { reason = ResetByUs _; _ } ->
+      | Closed { reason = ResetByUs _; _ }
+        when (* Past the stream's window, the client's error. *)
+             let known = Hashtbl.mem t.reset_streams stream_id in
+             data_after_reset t stream_id payload_len32 || not known ->
         (* From RFC7540§6.9:
          *   A receiver that receives a flow-controlled frame MUST always
          *   account for its contribution against the connection flow-control
@@ -973,6 +1020,11 @@ let process_data_frame
          *   a stream in this state MUST be treated as a connection error
          *   (Section 5.4.1) of type PROTOCOL_ERROR. *)
         report_connection_error t Error_code.ProtocolError
+      else if data_after_reset t stream_id payload_len32
+      then
+        (* On its way when the server reset the stream, which it no longer
+         * tracks: not the client's error. *)
+        send_window_update t t.streams payload_len32
       else (
         send_window_update t t.streams payload_len32;
         let frame_info = Writer.make_frame_info stream_id in
@@ -1523,6 +1575,8 @@ let create_generic ~h2c ~config ~error_handler request_handler =
       ; unacked_settings = 0
       ; connection_credit = 0l
       ; client_errors = 0
+      ; reset_streams = Hashtbl.create 16
+      ; reset_order = Queue.create ()
       ; hpack_encoder = Hpack.Encoder.(create settings.header_table_size)
       ; hpack_decoder =
           Hpack.Decoder.create
