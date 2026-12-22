@@ -516,6 +516,12 @@ module Reqd : sig
   val response : t -> Response.t option
   val response_exn : t -> Response.t
 
+  val pending_request_body_bytes : t -> int
+  (** [pending_request_body_bytes reqd] is how many bytes of the request's
+      body have come and wait for the application to read them: they hold
+      that much of the connection's flow-control window, and of the
+      stream's. *)
+
   val pending_response_bytes : t -> int
   (** [pending_response_bytes reqd] is how many bytes given as the response's
       body are not handed to the connection's output yet: those that wait for
