@@ -513,6 +513,12 @@ module Reqd : sig
       response is complete. The end of the request's body, if it comes from
       this, is then not that of a complete request. *)
 
+  val is_cut_short : t -> bool
+  (** [is_cut_short reqd] is whether a RST_STREAM frame, from either side, ended
+      the stream before its time. Unlike {!is_reset}, it is [false] for the
+      reset with [NO_ERROR] that this side sends once the response is complete,
+      when the request is not. *)
+
   val response : t -> Response.t option
   val response_exn : t -> Response.t
 

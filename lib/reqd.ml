@@ -130,6 +130,12 @@ let is_reset (t : t) =
   | Closed { reason = ResetByUs _ | ResetByThem _; _ } -> true
   | Closed { reason = Finished; _ } | Idle | Reserved _ | Active _ -> false
 
+let is_cut_short (t : t) =
+  match t.state with
+  | Closed { reason = ResetByUs Error_code.NoError; _ } -> false
+  | Closed { reason = ResetByUs _ | ResetByThem _; _ } -> true
+  | Closed { reason = Finished; _ } | Idle | Reserved _ | Active _ -> false
+
 let response (t : t) =
   match t.state with
   | Idle | Active (Open (WaitingForPeer | PartialHeaders _), _) -> None

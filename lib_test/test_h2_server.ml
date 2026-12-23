@@ -2728,6 +2728,52 @@ module Server_connection_tests = struct
     check "RST_STREAM" 3;
     Alcotest.(check bool) "reset" true (Reqd.is_reset (List.hd !reqds))
 
+  (* A stream reset before its response has gone, or after. *)
+  let test_cut_short () =
+    let reqds = ref [] in
+    let t =
+      create_and_handle_preface ~error_handler (fun reqd ->
+        reqds := reqd :: !reqds)
+    in
+    let last () = List.hd !reqds in
+    let check label ~reset ~cut =
+      Alcotest.(check (pair bool bool))
+        label
+        (reset, cut)
+        (Reqd.is_reset (last ()), Reqd.is_cut_short (last ()))
+    in
+    let get ~flags stream = raw_frame ~typ:1 ~flags ~stream "\x82\x86\x84" in
+    let respond n =
+      Reqd.respond_with_string
+        (last ())
+        (Response.create `OK)
+        (String.make n 'x');
+      let rec flush () =
+        match next_write_operation t with
+        | `Write iovecs ->
+          report_write_result t (`Ok (IOVec.lengthv iovecs));
+          flush ()
+        | `Yield | `Close _ -> ()
+      in
+      flush ()
+    in
+    read_string t (get ~flags:5 1l);
+    respond 5;
+    check "complete" ~reset:false ~cut:false;
+    (* The client has not ended its request. *)
+    read_string t (get ~flags:4 3l);
+    respond 5;
+    check "complete, and the request is not" ~reset:true ~cut:false;
+    (* Past the client's window. *)
+    read_string t (get ~flags:5 5l);
+    respond 100_000;
+    check "the response waits" ~reset:false ~cut:false;
+    read_string t (raw_frame ~typ:3 ~flags:0 ~stream:5l "\000\000\000\008");
+    check "reset by the client" ~reset:true ~cut:true;
+    read_string t (get ~flags:5 7l);
+    read_string t (raw_frame ~typ:8 ~flags:0 ~stream:7l "\000\000\000\000");
+    check "reset after the client's error" ~reset:true ~cut:true
+
   (* TODO: test graceful shutdown, allowing lower numbered streams to
      complete. *)
   (* Frame type, stream and END_STREAM flag of each frame. *)
@@ -3395,6 +3441,7 @@ module Server_connection_tests = struct
     ; "the client's GOAWAY(NO_ERROR)", `Quick, test_client_goaway
     ; "max_header_list_size", `Quick, test_max_header_list_size
     ; "client_errors", `Quick, test_client_errors
+    ; "a stream reset before its response has gone, or after", `Quick, test_cut_short
     ; ( "graceful GOAWAY on idle connection closes after flushing GOAWAY"
       , `Quick
       , test_graceful_goaway_idle )
