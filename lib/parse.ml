@@ -686,7 +686,8 @@ module Reader = struct
       match t.parse_context, error_code with
       | ( { frame_header =
               { frame_type =
-                  Headers | PushPromise | Continuation | Settings | Unknown _
+                  ( Data | Headers | RSTStream | Settings | PushPromise | Ping
+                  | GoAway | WindowUpdate | Continuation | Unknown _ )
               ; _
               }
           ; _
@@ -698,7 +699,14 @@ module Reader = struct
          *   entire connection MUST be treated as a connection error (Section
          *   5.4.1); this includes any frame carrying a header block (Section
          *   4.3) (that is, HEADERS, PUSH_PROMISE, and CONTINUATION), SETTINGS,
-         *   and any frame with a stream identifier of 0. *)
+         *   and any frame with a stream identifier of 0.
+         *
+         * DATA counts in the connection's flow-control window, and the
+         * payload of a frame too large is skipped without being counted. The
+         * sections on RST_STREAM and WINDOW_UPDATE ask for a connection error
+         * for any wrong length, and those on PING and GOAWAY for any stream
+         * other than 0. This leaves PRIORITY, whose wrong length is a stream
+         * error (RFC7540§6.3). *)
         `Error Error.(ConnectionError (error_code, msg))
       | { did_report_stream_error = true; _ }, _ ->
         (* If the parser is in a `Fail` state and would report a stream error,

@@ -1017,6 +1017,46 @@ module Server_connection_tests = struct
       `Read
       (Reader.next t.reader)
 
+  (* A frame larger than SETTINGS_MAX_FRAME_SIZE is a connection error, on a
+     stream too, but for PRIORITY. *)
+  let test_frame_too_large () =
+    List.iter
+      (fun (name, frame_type, stream_id, expected) ->
+         let t =
+           create_and_handle_preface ~error_handler default_request_handler
+         in
+         let header = Bytes.make 9 '\000' in
+         (* 16,385 bytes, one more than the default. *)
+         Bytes.set header 1 '\x40';
+         Bytes.set header 2 '\x01';
+         Bytes.set header 3 (Char.chr frame_type);
+         Bytes.set header 8 (Char.chr stream_id);
+         let header = bs_of_string (Bytes.to_string header) in
+         let read = read t header ~off:0 ~len:9 in
+         Alcotest.(check int) (name ^ ": the header is read") 9 read;
+         Alcotest.check
+           read_operation
+           (name ^ ": the error")
+           (`Error expected)
+           (Reader.next t.reader))
+      (let connection = Error.(ConnectionError (FrameSizeError, "")) in
+       [ "DATA", 0, 1, connection
+       ; "HEADERS", 1, 1, connection
+       ; ("PRIORITY", 2, 1, Error.(StreamError (1l, FrameSizeError)))
+       ; "PRIORITY on stream 0", 2, 0, connection
+       ; "RST_STREAM", 3, 1, connection
+       ; "SETTINGS", 4, 0, connection
+       ; "PUSH_PROMISE", 5, 1, connection
+       ; "PING", 6, 0, connection
+       ; "PING on stream 1", 6, 1, connection
+       ; "GOAWAY", 7, 0, connection
+       ; "GOAWAY on stream 1", 7, 1, connection
+       ; "WINDOW_UPDATE", 8, 0, connection
+       ; "WINDOW_UPDATE on stream 1", 8, 1, connection
+       ; "CONTINUATION", 9, 1, connection
+       ; "an unknown type", 80, 1, connection
+       ])
+
   let test_reading_request_body () =
     let body_read_called = ref false in
     let body_eof_called = ref false in
@@ -1390,6 +1430,7 @@ module Server_connection_tests = struct
       , `Quick
       , test_nonzero_content_length_no_data_frames )
     ; "premature remote close with pending bytes", `Quick, test_unexpected_eof
+    ; "frames too large, of each type", `Quick, test_frame_too_large
     ; ( "frame size error unknown frame"
       , `Quick
       , test_read_frame_size_error_unknown_frame )

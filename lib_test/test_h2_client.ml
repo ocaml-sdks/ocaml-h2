@@ -1584,9 +1584,9 @@ module Client_connection_tests = struct
       ~on_eof:(fun () -> did_eof := true);
     Alcotest.(check bool) "on_eof called" true !did_eof
 
-  (* A DATA frame larger than SETTINGS_MAX_FRAME_SIZE is a stream error, and the
-     frames that follow it are read, however the input is cut: at once, header
-     first, or a byte at a time. *)
+  (* A PRIORITY frame larger than SETTINGS_MAX_FRAME_SIZE is a stream error, and
+     the frames that follow it are read, however the input is cut: at once,
+     header first, or a byte at a time. *)
   let test_frame_too_large () =
     let ping =
       Test_common.serialize_frame_string
@@ -1600,9 +1600,9 @@ module Client_connection_tests = struct
             Frame.Ping (Bigstringaf.of_string ~off:0 ~len:8 "12345678")
         }
     in
-    (* DATA, 20,000 bytes on stream 1, past the default 16,384. *)
+    (* PRIORITY, 20,000 bytes on stream 1, past the default 16,384. *)
     let wire =
-      "\x00\x4e\x20\x00\x00\x00\x00\x00\x01" ^ String.make 20_000 'a' ^ ping
+      "\x00\x4e\x20\x02\x00\x00\x00\x00\x01" ^ String.make 20_000 'a' ^ ping
     in
     let run pieces =
       let t = create_and_handle_preface ~error_handler:ignore () in
