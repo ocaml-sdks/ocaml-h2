@@ -3036,7 +3036,7 @@ module Client_connection_tests = struct
     Alcotest.(check bool) "No connection error" false !connection_error
 
   let test_stream_error_drains_after_goaway () =
-    (* GOAWAY, which lets the only stream go on, then a DATA frame on it
+    (* GOAWAY, which lets the only stream go on, then a PRIORITY frame on it
      * larger than the maximum frame size, of which only a few bytes come,
      * all in one read, then the end of the connection. The stream error
      * ends the last stream; the end of the connection, and the frame it cuts
@@ -3062,7 +3062,7 @@ module Client_connection_tests = struct
     let wire =
       "\x00\x00\x08\x07\x00\x00\x00\x00\x00"
       ^ "\x00\x00\x00\x01\x00\x00\x00\x00"
-      ^ "\x04\x01\x00\x00\x00\x00\x00\x00\x01"
+      ^ "\x04\x01\x00\x02\x00\x00\x00\x00\x01"
       ^ String.make 40 '\x00'
     in
     ignore (read t (bs_of_string wire) ~off:0 ~len:(String.length wire) : int);
@@ -4623,9 +4623,9 @@ module Client_connection_tests = struct
       (Buffer.contents read);
     Alcotest.(check bool) "on_eof called" true !eof
 
-  (* A DATA frame larger than SETTINGS_MAX_FRAME_SIZE is a stream error, and the
-     frames that follow it are read, however the input is cut: at once, header
-     first, or a byte at a time. *)
+  (* A PRIORITY frame larger than SETTINGS_MAX_FRAME_SIZE is a stream error, and
+     the frames that follow it are read, however the input is cut: at once,
+     header first, or a byte at a time. *)
   let test_frame_too_large () =
     let ping =
       Test_common.serialize_frame_string
@@ -4639,9 +4639,9 @@ module Client_connection_tests = struct
             Frame.Ping (Bigstringaf.of_string ~off:0 ~len:8 "12345678")
         }
     in
-    (* DATA, 20,000 bytes on stream 1, past the default 16,384. *)
+    (* PRIORITY, 20,000 bytes on stream 1, past the default 16,384. *)
     let wire =
-      "\x00\x4e\x20\x00\x00\x00\x00\x00\x01" ^ String.make 20_000 'a' ^ ping
+      "\x00\x4e\x20\x02\x00\x00\x00\x00\x01" ^ String.make 20_000 'a' ^ ping
     in
     let run pieces =
       let t = create_and_handle_preface ~error_handler:ignore () in
@@ -5549,15 +5549,15 @@ module Client_connection_tests = struct
 
   (* The errors that the last bytes before the end of the input hold are the
      same however the input is cut: at once, header first, or a byte at a time.
-     Here, two DATA frames larger than SETTINGS_MAX_FRAME_SIZE, stream errors,
-     then the header of a PING frame larger than it, a connection error, all
-     before the end of the input; or a DATA frame cut short by the end of the
-     input. As a runtime does, the bytes that a read leaves are read again, with
-     the next ones or with the end of the input. *)
+     Here, two PRIORITY frames larger than SETTINGS_MAX_FRAME_SIZE, stream
+     errors, then the header of a PING frame larger than it, a connection error,
+     all before the end of the input; or a DATA frame cut short by the end of
+     the input. As a runtime does, the bytes that a read leaves are read again,
+     with the next ones or with the end of the input. *)
   let test_errors_before_eof () =
-    let data_too_large =
-      (* DATA, 20,000 bytes on stream 1, past the default 16,384. *)
-      "\x00\x4e\x20\x00\x00\x00\x00\x00\x01" ^ String.make 20_000 'a'
+    let priority_too_large =
+      (* PRIORITY, 20,000 bytes on stream 1, past the default 16,384. *)
+      "\x00\x4e\x20\x02\x00\x00\x00\x00\x01" ^ String.make 20_000 'a'
     in
     (* PING, 20,000 bytes, which do not come. *)
     let ping_too_large = "\x00\x4e\x20\x06\x00\x00\x00\x00\x00" in
@@ -5615,7 +5615,7 @@ module Client_connection_tests = struct
     in
     check
       "frames too large"
-      (data_too_large ^ data_too_large ^ ping_too_large)
+      (priority_too_large ^ priority_too_large ^ ping_too_large)
       [ "stream FRAME_SIZE_ERROR (0x6)"; "connection FRAME_SIZE_ERROR (0x6)" ];
     check
       "a frame cut short"

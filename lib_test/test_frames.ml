@@ -384,7 +384,12 @@ let read_in_pieces wire cuts =
              Incomplete
          in
          (match Reader.next reader with
-         | `Error e -> results := `Next e :: !results
+         | `Error e ->
+           results := `Next e :: !results;
+           (* As the connections do. *)
+           (match e with
+           | Error.ConnectionError _ -> Reader.stop reader
+           | StreamError _ -> ())
          | `Read | `Close -> ());
          String.sub input read (len - read), off + n)
       ("", 0)
