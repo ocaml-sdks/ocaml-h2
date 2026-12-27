@@ -860,6 +860,81 @@ module Server_connection_tests = struct
         "Expected state machine to issue a write operation after seeing \
          headers."
 
+  (* The body of a request refused at its headers comes while the error handler
+     prepares the response: it does not reset the stream, which would lose the
+     response. *)
+  let test_refused_request_body () =
+    let start = ref None in
+    let error_handler ?request:_ _ start_response =
+      start := Some start_response
+    in
+    let t =
+      create_and_handle_preface ~error_handler (fun _ ->
+        Alcotest.fail "the request has a handler")
+    in
+    let raw_frame ~typ ~flags payload =
+      let b = Bytes.make 9 '\000' in
+      Bytes.set_uint16_be b 1 (String.length payload);
+      Bytes.set_uint8 b 3 typ;
+      Bytes.set_uint8 b 4 flags;
+      Bytes.set_int32_be b 5 1l;
+      Bytes.to_string b ^ payload
+    in
+    let frames () =
+      let rec go acc =
+        match next_write_operation t with
+        | `Write iovecs ->
+          let s = Write_operation.iovecs_to_string iovecs in
+          report_write_result t (`Ok (IOVec.lengthv iovecs));
+          go (acc ^ s)
+        | `Yield | `Close _ -> acc
+      in
+      match go "" with "" -> [] | s -> parse_frames s
+    in
+    (* A POST without a path. *)
+    read_string t (raw_frame ~typ:1 ~flags:4 "\x83\x86");
+    ignore (frames ());
+    read_string t (raw_frame ~typ:0 ~flags:0 "abc");
+    read_string t (raw_frame ~typ:0 ~flags:1 "def");
+    let after_body = frames () in
+    Alcotest.(check bool)
+      "not reset"
+      false
+      (List.exists
+         (fun f ->
+            match f.Frame.frame_payload with
+            | Frame.RSTStream _ -> true
+            | _ -> false)
+         after_body);
+    Alcotest.(check int32)
+      "the connection's window is given back"
+      6l
+      (List.fold_left
+         (fun n f ->
+            match f.Frame.frame_payload with
+            | Frame.WindowUpdate inc when f.frame_header.stream_id = 0l ->
+              Int32.add n inc
+            | _ -> n)
+         0l
+         after_body);
+    let body = (Option.get !start) Headers.empty in
+    Body.Writer.write_string body "refused";
+    Body.Writer.close body;
+    let data =
+      List.filter_map
+        (fun f ->
+           match f.Frame.frame_payload with
+           | Frame.Data data ->
+             Some
+               (Bigstringaf.substring
+                  data
+                  ~off:0
+                  ~len:(Bigstringaf.length data))
+           | _ -> None)
+        (frames ())
+    in
+    Alcotest.(check string) "the response" "refused" (String.concat "" data)
+
   let test_client_max_concurrent_streams () =
     (* From RFC7540§5.1.2: [...] clients specify the maximum number of
      * concurrent streams the server can initiate, and servers specify the
@@ -1398,6 +1473,9 @@ module Server_connection_tests = struct
       , test_reading_request_body )
     ; "accepting multiple RST_STREAM frames", `Quick, test_rst_stream_frames
     ; "flow control", `Quick, test_flow_control
+    ; ( "the body of a request refused at its headers"
+      , `Quick
+      , test_refused_request_body )
     ; ( "flow control -- can send empty data frame"
       , `Quick
       , test_flow_control_can_send_empty_data_frame )
