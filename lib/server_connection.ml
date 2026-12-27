@@ -971,6 +971,14 @@ let process_data_frame
               | exn -> Reqd.report_exn descriptor exn);
               if end_stream then Body.Reader.close request_body);
             Reqd.flush_request_body descriptor)
+      | Active (Open FullHeaders, _) when allowed_to_receive ->
+        (* The request was refused at its headers, and has no body, but the
+         * client may have begun to send it. The error handler may still be
+         * preparing the response: resetting the stream would lose it. The
+         * stream gets no more credit, so that the client cannot send more than
+         * its window. *)
+        Scheduler.deduct_inflow stream payload_len32;
+        send_window_update t t.streams payload_len32
       | Idle ->
         (* From RFC7540§5.1:
          *   idle: [...] Receiving any frame other than HEADERS or PRIORITY on

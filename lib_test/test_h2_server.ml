@@ -2729,6 +2729,82 @@ module Server_connection_tests = struct
       (Headers.get (List.hd !requests).headers "x-a");
     Alcotest.(check bool) "not closed" false (is_closed t)
 
+  (* The body of a request refused at its headers comes while the error handler
+     prepares the response: it does not reset the stream, which would lose the
+     response. *)
+  let test_refused_request_body () =
+    let config = { Config.default with max_header_list_size = Some 1000 } in
+    List.iter
+      (fun (label, headers) ->
+         let start = ref None in
+         let error_handler ?request:_ _ start_response =
+           start := Some start_response
+         in
+         let t =
+           create_and_handle_preface ~config ~error_handler (fun _ ->
+             Alcotest.fail "the request has a handler")
+         in
+         let frames () =
+           let rec go acc =
+             match next_write_operation t with
+             | `Write iovecs ->
+               let s = Write_operation.iovecs_to_string iovecs in
+               report_write_result t (`Ok (IOVec.lengthv iovecs));
+               go (acc ^ s)
+             | `Yield | `Close _ -> acc
+           in
+           let s = go "" in
+           if s = "" then [] else parse_frames s
+         in
+         let resets =
+           List.filter_map (fun f ->
+             match f.Frame.frame_payload with
+             | Frame.RSTStream code -> Some code
+             | _ -> None)
+         in
+         read_string t (raw_frame ~typ:1 ~flags:4 ~stream:1l headers);
+         ignore (frames ());
+         read_string t (raw_frame ~typ:0 ~flags:0 ~stream:1l "abc");
+         read_string t (raw_frame ~typ:0 ~flags:1 ~stream:1l "def");
+         let after_body = frames () in
+         Alcotest.(check int)
+           (label ^ ": not reset")
+           0
+           (List.length (resets after_body));
+         Alcotest.(check int32)
+           (label ^ ": the connection's window is given back")
+           6l
+           (List.fold_left
+              (fun n f ->
+                 match f.Frame.frame_payload with
+                 | Frame.WindowUpdate inc when f.frame_header.stream_id = 0l ->
+                   Int32.add n inc
+                 | _ -> n)
+              0l
+              after_body);
+         let body = (Option.get !start) Headers.empty in
+         Body.Writer.write_string body "refused";
+         Body.Writer.close body;
+         let data =
+           List.filter_map
+             (fun f ->
+                match f.Frame.frame_payload with
+                | Frame.Data { IOVec.buffer; off; len } ->
+                  Some (Bigstringaf.substring buffer ~off ~len)
+                | _ -> None)
+             (frames ())
+         in
+         Alcotest.(check string)
+           (label ^ ": the response")
+           "refused"
+           (String.concat "" data))
+      [ ( "headers too large"
+        , "\x83\x86\x84\x40\x03x-a\x64"
+          ^ String.make 100 'a'
+          ^ String.make 100 '\xbe' )
+      ; "malformed", "\x83\x86"
+      ]
+
   (* The errors that a client makes the server answer with a reset. *)
   let test_client_errors () =
     let reqds = ref [] in
@@ -3481,6 +3557,9 @@ module Server_connection_tests = struct
       , test_graceful_goaway )
     ; "the client's GOAWAY(NO_ERROR)", `Quick, test_client_goaway
     ; "max_header_list_size", `Quick, test_max_header_list_size
+    ; ( "the body of a request refused at its headers"
+      , `Quick
+      , test_refused_request_body )
     ; "client_errors", `Quick, test_client_errors
     ; "a stream reset before its response has gone, or after", `Quick, test_cut_short
     ; ( "graceful GOAWAY on idle connection closes after flushing GOAWAY"
