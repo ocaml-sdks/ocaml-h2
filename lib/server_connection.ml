@@ -1551,6 +1551,17 @@ let create_generic ~h2c ~config ~error_handler request_handler =
           process_goaway_frame t frame ~last_stream_id ~data error
         | WindowUpdate window_size ->
           process_window_update_frame t frame window_size
+        | Continuation _ when t.receiving_headers_for_stream = None ->
+          (* From RFC9113§6.10:
+           *   A CONTINUATION frame MUST be preceded by a HEADERS, PUSH_PROMISE
+           *   or CONTINUATION frame without the END_HEADERS flag set. A
+           *   recipient that observes violation of this rule MUST respond with
+           *   a connection error (Section 5.4.1) of type PROTOCOL_ERROR.
+           *
+           * The stream may still have the parser of its last header block:
+           * running it again would decode the block twice, and leave the HPACK
+           * decoder's table out of step. *)
+          report_connection_error t Error_code.ProtocolError
         | Continuation headers_block ->
           process_continuation_frame t frame headers_block
         | Unknown _ ->

@@ -741,6 +741,70 @@ module Client_connection_tests = struct
       | Closed { reason = Finished; _ } -> true
       | _ -> false)
 
+  (* The trailers are complete, but the request's body is not: the stream is
+   * still there when the server sends a CONTINUATION frame too many. *)
+  let test_continuation_after_trailers () =
+    let t = create_and_handle_preface ~error_handler:ignore () in
+    let request = Request.create ~scheme:"http" `POST "/" in
+    let trailers = ref 0 in
+    let _request_body =
+      Client_connection.request
+        t
+        request
+        ~flush_headers_immediately:true
+        ~trailers_handler:(fun _ -> incr trailers)
+        ~error_handler:(fun _ -> ())
+        ~response_handler:(fun _ _ -> ())
+    in
+    let _ = written_frames t in
+    let hpack_encoder = Hpack.Encoder.create 4096 in
+    read_response
+      t
+      hpack_encoder
+      ~flags:Flags.(default_flags |> set_end_header)
+      (Response.create `OK);
+    let trailers_frame =
+      { Frame.frame_header =
+          { payload_length = 0
+          ; stream_id = 1l
+          ; flags = Flags.(default_flags |> set_end_stream)
+          ; frame_type = Headers
+          }
+      ; frame_payload =
+          Frame.Headers
+            ( Priority.default_priority
+            , encode_headers
+                hpack_encoder
+                Headers.(of_list [ "grpc-status", "0" ]) )
+      }
+    in
+    let continuation headers =
+      { Frame.frame_header =
+          { trailers_frame.frame_header with
+            flags = Flags.(default_flags |> set_end_header)
+          ; frame_type = Continuation
+          }
+      ; frame_payload =
+          Frame.Continuation (encode_headers hpack_encoder headers)
+      }
+    in
+    read_frames
+      t
+      [ trailers_frame; continuation Headers.(of_list [ "a", "b" ]) ];
+    Alcotest.(check int) "The trailers" 1 !trailers;
+    read_frames t [ continuation Headers.(of_list [ "c", "d" ]) ];
+    Alcotest.(check int) "The trailers are not given again" 1 !trailers;
+    let frames, _ = flush_pending_writes t in
+    Alcotest.(check bool)
+      "A connection error"
+      true
+      (List.exists
+         (fun { Frame.frame_payload; _ } ->
+            match frame_payload with
+            | Frame.GoAway (_, Error_code.ProtocolError, _) -> true
+            | _ -> false)
+         frames)
+
   let test_push_handler_success () =
     let push_handler_called = ref false in
     let push_response_handler_called = ref false in
@@ -5719,6 +5783,9 @@ module Client_connection_tests = struct
     ; ( "trailers in a HEADERS and a CONTINUATION frame"
       , `Quick
       , test_trailers_continuation_frame )
+    ; ( "a CONTINUATION frame after the trailers"
+      , `Quick
+      , test_continuation_after_trailers )
     ; "push handler successful response", `Quick, test_push_handler_success
     ; "push handler cancels push", `Quick, test_push_handler_cancel
     ; "ping", `Quick, test_ping

@@ -3177,6 +3177,62 @@ module Server_connection_tests = struct
       writer_yields t
     | _ -> Alcotest.fail "Expected response write after CONTINUATION trailers"
 
+  (* The trailers are complete, and refused, but the response to that has not
+   * started: the stream is still there when the client sends a CONTINUATION
+   * frame too many. *)
+  let test_continuation_after_refused_trailers () =
+    let errors = ref 0 in
+    let error_handler ?request:_ _error _start_response = incr errors in
+    let t = create_and_handle_preface ~error_handler (fun _reqd -> ()) in
+    let request = Request.create ~scheme:"http" `POST "/" in
+    read_request ~body:"yes" t request;
+    let hpack_encoder = Hpack.Encoder.create 4096 in
+    let block name =
+      let f = Faraday.create 64 in
+      Hpack.Encoder.encode_header
+        hpack_encoder
+        f
+        { Hpack.name; value = "a"; sensitive = false };
+      Faraday.serialize_to_bigstring f
+    in
+    let continuation name =
+      { Frame.frame_header =
+          { payload_length = 0
+          ; stream_id = 1l
+          ; flags = Flags.(default_flags |> set_end_header)
+          ; frame_type = Continuation
+          }
+      ; frame_payload = Frame.Continuation (block name)
+      }
+    in
+    let trailers =
+      { Frame.frame_header =
+          { payload_length = 0
+          ; stream_id = 1l
+          ; flags = Flags.(default_flags |> set_end_stream)
+          ; frame_type = Headers
+          }
+      ; frame_payload = Frame.Headers (Priority.default_priority, block ":path")
+      }
+    in
+    read_frames t [ trailers; continuation "b" ];
+    Alcotest.(check int) "The trailers are refused" 1 !errors;
+    Alcotest.(check bool) "The connection is open" false (is_closed t);
+    read_frames t [ continuation "c" ];
+    match next_write_operation t with
+    | `Write iovecs ->
+      let frames = parse_frames (Write_operation.iovecs_to_string iovecs) in
+      Alcotest.(check bool)
+        "A connection error"
+        true
+        (List.exists
+           (fun Frame.{ frame_payload; _ } ->
+              match frame_payload with
+              | Frame.GoAway (_, Error_code.ProtocolError, _) -> true
+              | _ -> false)
+           frames)
+    | _ -> Alcotest.fail "Expected a GOAWAY frame"
+
   let test_padded_data_frame_window_update () =
     let reqd_ref = ref None in
     let request_handler reqd = reqd_ref := Some reqd in
@@ -3534,6 +3590,9 @@ module Server_connection_tests = struct
     ; ( "request trailers split across HEADERS and CONTINUATION"
       , `Quick
       , test_request_trailers_continuation )
+    ; ( "a CONTINUATION frame after refused trailers"
+      , `Quick
+      , test_continuation_after_refused_trailers )
     ; ( "padded DATA frame credits padding back to flow-control windows"
       , `Quick
       , test_padded_data_frame_window_update )
